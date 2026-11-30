@@ -1,8 +1,10 @@
 # Sistema Cashless
 
-Prototipo visual de un sistema cashless independiente con manillas NFC.
+Prototipo de un sistema cashless independiente con manillas NFC. Empieza vacío y se configura desde la pantalla.
 
-- `index.html`: prototipo estático con datos de ejemplo (panel, app de cobro, recargas, manillas y movimientos). No tiene servidor ni lee manillas reales.
+Módulos: Inicio (resumen y control de caja), Manillas (registrar, activar, bloquear, reponer, liberar), Recargas, Cobro (app de punto de consumo), Cierre de cuenta, Reportes y Configuración (puntos de consumo, usuarios y perfiles, tipos de cliente, métodos de recarga, moneda, política de saldo).
+
+- `index.html`: prototipo estático. Los datos se guardan solo en el navegador (localStorage); no hay servidor ni lectura NFC real.
 - Despliegue: Coolify, build pack Static (nginx), dominio https://cashless.proshop.lat
 
 Cuando empiece el desarrollo real, mover el prototipo a `/prototipo`.
