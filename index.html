@@ -329,9 +329,12 @@ input:focus,select:focus{border-color:var(--accent)}
 
 <script>
 const KEY="cashless-v1";
-const blank=()=>({puntos:[],usuarios:[{id:"u1",nombre:"Administrador",rol:"admin"}],tipos:[],metodos:[],manillas:{},movs:[],moneda:"Bs",pol:{devolver:true,mantener:true,cerrar:true},sesion:"u1",seq:1});
+const BASE_USERS=()=>[{id:"u1",nombre:"Administrador",rol:"admin"},{id:"u2",nombre:"Supervisor",rol:"supervisor"},{id:"u3",nombre:"Caja 1",rol:"caja"},{id:"u4",nombre:"Punto 1",rol:"punto"},{id:"u5",nombre:"Contador",rol:"contador"}];
+const blank=()=>({puntos:[],usuarios:BASE_USERS(),tipos:[],metodos:[],manillas:{},movs:[],moneda:"Bs",pol:{devolver:true,mantener:true,cerrar:true},sesion:"u1",seq:1});
 let D;
 try{D=JSON.parse(localStorage.getItem(KEY))||blank()}catch(e){D=blank()}
+/* datos guardados antes de los perfiles nuevos: agregar los usuarios base que falten */
+BASE_USERS().forEach(b=>{if(!D.usuarios.some(u=>u.rol===b.rol)&&!D.usuarios.some(u=>u.id===b.id))D.usuarios.push(b)});
 const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(D))}catch(e){}};
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -351,7 +354,7 @@ const emptyRow=(cols,t,s)=>`<tr><td colspan="${cols}"><div class="empty"><b>${t}
 /* sesión y pestañas */
 let vista="inicio";
 function renderSesion(){
-  $("who").innerHTML=D.usuarios.map(u=>`<option value="${u.id}" ${u.id===D.sesion?"selected":""}>${esc(u.nombre)} · ${ROL[u.rol]}</option>`).join("");
+  $("who").innerHTML=D.usuarios.map(u=>`<option value="${u.id}" ${u.id===D.sesion?"selected":""}>${esc(u.nombre)}${u.nombre===ROL[u.rol]?"":" · "+ROL[u.rol]}</option>`).join("");
   const r=yo().rol;
   document.querySelectorAll("#tabs button").forEach(b=>b.hidden=!b.dataset.r.split(" ").includes(r));
   const vis=[...document.querySelectorAll("#tabs button")].filter(b=>!b.hidden);
