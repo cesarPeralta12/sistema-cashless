@@ -145,12 +145,12 @@ input:focus,select:focus{border-color:var(--accent)}
     <div class="hdr-r"><label for="who">Sesión</label><select id="who"></select></div>
   </header>
   <nav role="tablist" id="tabs">
-    <button role="tab" data-v="inicio" data-r="admin">Inicio</button>
-    <button role="tab" data-v="manillas" data-r="admin caja">Manillas</button>
+    <button role="tab" data-v="inicio" data-r="admin supervisor contador">Inicio</button>
+    <button role="tab" data-v="manillas" data-r="admin caja supervisor">Manillas</button>
     <button role="tab" data-v="recargas" data-r="admin caja">Recargas</button>
     <button role="tab" data-v="cobro" data-r="admin punto">Cobro</button>
-    <button role="tab" data-v="cierre" data-r="admin caja">Cierre</button>
-    <button role="tab" data-v="reportes" data-r="admin">Reportes</button>
+    <button role="tab" data-v="cierre" data-r="admin caja supervisor">Cierre</button>
+    <button role="tab" data-v="reportes" data-r="admin supervisor contador">Reportes</button>
     <button role="tab" data-v="config" data-r="admin">Configuración</button>
   </nav>
 </div></div>
@@ -288,10 +288,14 @@ input:focus,select:focus{border-color:var(--accent)}
       <h3>Usuarios y permisos</h3>
       <form class="row" id="f-user">
         <div><label for="us-nom">Nombre</label><input id="us-nom" placeholder="Ej.: Cajero 1" autocomplete="off"></div>
-        <div><label for="us-rol">Perfil</label><select id="us-rol"><option value="caja">Caja / Recepción</option><option value="punto">Punto de consumo</option><option value="admin">Administrador</option></select></div>
+        <div><label for="us-rol">Perfil</label><select id="us-rol"><option value="caja">Caja / Recepción</option><option value="punto">Punto de consumo</option><option value="supervisor">Supervisor</option><option value="contador">Contador</option><option value="admin">Administrador</option></select></div>
         <button class="primary" type="submit">Agregar</button>
       </form>
       <div class="tbl" style="margin-top:12px"><table id="t-us"></table></div>
+    </div>
+    <div class="panel" style="grid-column:1 / -1">
+      <h3>Permisos por perfil</h3>
+      <div class="tbl"><table id="t-perm"></table></div>
     </div>
     <div class="panel">
       <h3>Tipos de cliente</h3>
@@ -336,7 +340,7 @@ const r2=n=>Math.round(n*100)/100;
 const pad=n=>String(n).padStart(6,"0");
 const norm=c=>{c=String(c).trim().replace(/^#/,"");return /^\d+$/.test(c)?pad(+c):c};
 const yo=()=>D.usuarios.find(u=>u.id===D.sesion)||D.usuarios[0];
-const ROL={admin:"Administrador",caja:"Caja / Recepción",punto:"Punto de consumo"};
+const ROL={admin:"Administrador",supervisor:"Supervisor",caja:"Caja / Recepción",punto:"Punto de consumo",contador:"Contador"};
 const hoy=()=>{const d=new Date();return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0")};
 function mov(tipo,cod,monto,punto,extra){D.movs.push(Object.assign({id:D.seq++,t:Date.now(),f:hoy(),tipo,cod,monto:r2(monto),punto:punto||"Caja",op:yo().nombre},extra||{}));}
 let tt;function toast(h){const t=$("toast");t.innerHTML=h;t.hidden=false;clearTimeout(tt);tt=setTimeout(()=>t.hidden=true,2600)}
@@ -543,6 +547,20 @@ $("reset").onclick=()=>{$("reset-c").innerHTML=`<div class="confirm"><span>¿Bor
   $("rs-n").onclick=()=>$("reset-c").innerHTML="";
   $("rs-y").onclick=()=>{D=blank();save();$("reset-c").innerHTML="";C={paso:0,punto:"",monto:""};renderSesion();renderAll();toast("Datos borrados")}};
 
-function renderAll(){renderInicio();renderManillas();renderRecargas();renderReportes();renderConfig();renderCierre();if(C.paso===0)phoneUI()}
+const PERM=[
+  ["Ver resumen y control de caja",["admin","supervisor","contador"]],
+  ["Registrar y activar manillas",["admin","caja","supervisor"]],
+  ["Bloquear y reponer manillas perdidas",["admin","caja","supervisor"]],
+  ["Recargar saldo",["admin","caja"]],
+  ["Cobrar en punto de consumo",["admin","punto"]],
+  ["Cerrar cuentas y devolver saldo",["admin","caja","supervisor"]],
+  ["Ver reportes de movimientos",["admin","supervisor","contador"]],
+  ["Configurar puntos, usuarios y políticas",["admin"]]];
+function renderPerm(){
+  const R=["admin","supervisor","caja","punto","contador"];
+  $("t-perm").innerHTML=`<tr><th>Acción</th>${R.map(r=>`<th style="text-align:center">${ROL[r]}</th>`).join("")}</tr>`+
+    PERM.map(([a,rs])=>`<tr><td>${a}</td>${R.map(r=>`<td style="text-align:center">${rs.includes(r)?'<span class="pill p-ok">Sí</span>':'<span style="color:var(--muted)">—</span>'}</td>`).join("")}</tr>`).join("");
+}
+function renderAll(){renderPerm();renderInicio();renderManillas();renderRecargas();renderReportes();renderConfig();renderCierre();if(C.paso===0)phoneUI()}
 renderSesion();renderAll();
 </script>
