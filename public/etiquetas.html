@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Etiquetas QR · Sistema Cashless</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@800&family=IBM+Plex+Mono:wght@500&family=IBM+Plex+Sans:wght@400;600&display=swap">
+<style>
+:root{--ink:#111827;--muted:#5c667d;--line:#d5dbe6;--accent:#2457d6;--signal:#f5a524}
+*{box-sizing:border-box}
+body{margin:0;background:#eef1f6;color:var(--ink);font-family:"IBM Plex Sans",system-ui,sans-serif}
+.bar{position:sticky;top:0;background:var(--ink);color:#e6ebf5;padding:14px max(16px,env(safe-area-inset-right)) 14px max(16px,env(safe-area-inset-left));display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}
+.bar b{font-family:Manrope,system-ui,sans-serif}
+.bar span{color:#94a0b8;font-size:.9rem}
+.bar button{font:inherit;font-weight:600;border:0;border-radius:8px;padding:10px 18px;background:var(--signal);color:var(--ink);cursor:pointer}
+.hoja{display:grid;grid-template-columns:repeat(auto-fill,minmax(52mm,1fr));gap:4mm;padding:8mm;max-width:210mm;margin:0 auto}
+.et{background:#fff;border:1px dashed var(--line);border-radius:3mm;padding:3mm;display:flex;gap:3mm;align-items:center;break-inside:avoid}
+.et .qr{width:22mm;height:22mm;flex:0 0 22mm}
+.et .qr svg,.et .qr img{width:100%;height:100%;display:block}
+.et .c{font-family:"IBM Plex Mono",monospace;font-size:13pt;font-weight:500;letter-spacing:.04em}
+.et small{display:block;font-size:6.5pt;color:var(--muted);line-height:1.25;margin-top:1mm}
+.et .tag{display:inline-block;font-size:6pt;font-weight:600;background:var(--signal);border-radius:1mm;padding:.3mm 1.4mm;margin-bottom:1mm}
+.err{max-width:520px;margin:40px auto;padding:16px;background:#fff;border-radius:10px;color:#c8352b}
+@media print{body{background:#fff}.bar{display:none}.hoja{padding:0;max-width:none}.et{border-color:#bbb}@page{size:A4;margin:8mm}}
+</style>
+</head>
+<body>
+<div class="bar"><div><b>Etiquetas QR</b> <span id="info"></span></div><button type="button" id="imp">Imprimir</button></div>
+<div class="hoja" id="hoja"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
+<script>
+const q=new URLSearchParams(location.search);
+const d=Math.floor(+q.get("desde")),h=Math.floor(+q.get("hasta"));
+const pad=n=>String(n).padStart(6,"0");
+document.getElementById("imp").onclick=()=>window.print();
+if(!(d>=1)||!(h>=d)||h-d>499){
+  document.getElementById("hoja").outerHTML='<p class="err">Rango no válido. Vuelve al sistema e indica desde y hasta (máximo 500 etiquetas).</p>';
+}else if(typeof qrcode!=="function"){
+  document.getElementById("hoja").outerHTML='<p class="err">No se pudo cargar el generador de QR. Revisa tu conexión a internet y recarga la página.</p>';
+}else{
+  const base=location.origin+"/saldo.html?c=";
+  let html="";
+  for(let i=d;i<=h;i++){
+    const c=pad(i),qr=qrcode(0,"M");qr.addData(base+c);qr.make();
+    html+=`<div class="et"><div class="qr">${qr.createSvgTag({cellSize:2,margin:0,scalable:true})}</div><div><span class="tag">CASHLESS</span><div class="c">#${c}</div><small>Escanea para ver tu saldo</small></div></div>`;
+  }
+  document.getElementById("hoja").innerHTML=html;
+  document.getElementById("info").textContent=`#${pad(d)} a #${pad(h)} · ${h-d+1} etiquetas`;
+}
+</script>
+</body>
+</html>

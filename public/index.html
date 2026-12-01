@@ -1,5 +1,13 @@
+<!doctype html>
+<html lang="es">
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Sistema Cashless</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#111827">
+<link rel="icon" href="icono.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icono.svg">
+<meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@600;800&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
 <style>
@@ -229,6 +237,24 @@ table tr:not(:first-child):hover td{background:var(--surface2)}
 #caja td.num{padding-left:16px}
 .login-foot{margin-top:16px;text-align:center;font-size:.84rem;color:var(--muted)}
 .login-foot a{color:var(--accent)}
+/* celular: la pantalla de cobro ocupa todo el ancho */
+@media (max-width:700px){
+  .phone{width:100%;background:none;padding:0;box-shadow:none;border-radius:0}
+  .phone::before{display:none}
+  .screen{min-height:0;border-radius:14px;padding:16px;border:1px solid var(--line)}
+  #v-cobro .notes{display:none}
+  #v-cobro .sub{display:none}
+  .keys button{padding:14px;font-size:1.25rem}
+  .prods{max-height:none;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .prods button{padding:12px}
+  .amount{font-size:2.4rem}
+}
+.scan{position:relative;border-radius:12px;overflow:hidden;background:#000;aspect-ratio:1/1}
+.scan video{width:100%;height:100%;object-fit:cover;display:block}
+.scan::after{content:"";position:absolute;inset:18%;border:3px solid var(--signal);border-radius:14px;box-shadow:0 0 0 999px rgba(0,0,0,.35)}
+.btn.qr{display:flex;align-items:center;justify-content:center;gap:8px;width:100%}
+.btn.qr svg{width:18px;height:18px}
+.install{display:none;margin-top:10px}
 .login{position:fixed;inset:0;z-index:30;background:var(--ink);display:grid;place-items:center;padding:24px max(16px,env(safe-area-inset-right,0px)) 24px max(16px,env(safe-area-inset-left,0px));overflow:auto}
 .login-card{width:100%;max-width:380px;background:var(--surface);border-radius:14px;padding:28px;box-shadow:0 30px 60px -20px rgba(0,0,0,.6)}
 .login-card .brand{margin-bottom:22px}
@@ -251,7 +277,7 @@ table tr:not(:first-child):hover td{background:var(--surface2)}
 <div class="band"><div class="band-in">
   <header>
     <div class="brand"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#111827" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M7 8.5a5 5 0 0 1 0 7"/><path d="M10.5 6a9 9 0 0 1 0 12"/><path d="M14 3.5a13 13 0 0 1 0 17"/></svg></div><div><h1>Sistema Cashless</h1><small>Pagos sin contacto con manillas NFC</small></div></div>
-    <div class="hdr-r"><label>Sesión</label><div class="who-n" id="who-n"></div><button class="btn sm" id="salir" type="button">Salir</button></div>
+    <div class="hdr-r"><label>Sesión</label><div class="who-n" id="who-n"></div><button class="btn sm" id="salir" type="button">Salir</button><button class="btn sm install" id="instalar" type="button">Instalar app</button></div>
   </header>
   <nav role="tablist" id="tabs">
     <button role="tab" data-v="inicio" data-r="admin supervisor contador"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5"/><path d="M5 10v10h14V10"/><path d="M10 20v-6h4v6"/></svg><span>Inicio</span></button>
@@ -294,6 +320,11 @@ table tr:not(:first-child):hover td{background:var(--surface2)}
           <button class="primary" type="submit">Registrar</button>
         </div>
         <div id="reg-msg"></div>
+      </form>
+      <form class="row" id="f-etq" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--line)">
+        <div><label for="etq-d">Etiquetas QR · desde</label><input id="etq-d" type="number" min="1" placeholder="1"></div>
+        <div><label for="etq-h">hasta</label><input id="etq-h" type="number" min="1" placeholder="50"></div>
+        <button class="btn" type="submit">Imprimir etiquetas</button>
       </form>
     </div>
     <div class="panel">
@@ -697,9 +728,11 @@ function phoneUI(){
   }else if(C.paso===1){
     const total=conProd?totalItems():+C.monto;
     P.innerHTML=top+`<div class="amount">${esc(D.moneda)} ${total.toLocaleString("es-BO")}</div><div class="tap">Acerque la manilla</div>
-    <form id="f-leer" class="form"><div><label for="lee">Simular lectura NFC: código</label><input id="lee" class="mono" placeholder="000001" autocomplete="off"></div>
-    <button class="primary" type="submit" id="leer-btn">Leer manilla</button></form><button class="btn" id="back" type="button">Cancelar</button>`;
-    $("back").onclick=()=>{C.paso=0;phoneUI()};
+    ${PUEDE_QR?`<button class="btn qr" type="button" id="qr-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 7V4h3M21 7V4h-3M3 17v3h3M21 17v3h-3M7 12h10"/></svg>Escanear QR de la manilla</button><div id="qr-box"></div>`:""}
+    <form id="f-leer" class="form"><div><label for="lee">${PUEDE_QR?"O escribe el código":"Código de la manilla"}</label><input id="lee" class="mono" placeholder="000001" autocomplete="off" inputmode="numeric"></div>
+    <button class="primary" type="submit" id="leer-btn">Cobrar a esta manilla</button></form><button class="btn" id="back" type="button">Cancelar</button>`;
+    $("back").onclick=()=>{pararQR();C.paso=0;phoneUI()};
+    if(PUEDE_QR)$("qr-btn").onclick=iniciarQR;
     $("f-leer").onsubmit=e=>{e.preventDefault();$("leer-btn").disabled=true;cobrar(norm($("lee").value))};
   }
 }
@@ -719,6 +752,34 @@ async function cobrar(k){
   try{await cargar()}catch(e){}
   renderAll();
 }
+
+/* escaneo de QR con la cámara (Chrome en Android) */
+const PUEDE_QR=("BarcodeDetector" in window)&&!!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia);
+let QR={stream:null,timer:null};
+function codigoDeQR(txt){try{const u=new URL(txt);const c=u.searchParams.get("c");if(c)return norm(c)}catch(e){}return norm(txt)}
+async function iniciarQR(){
+  try{
+    const det=new BarcodeDetector({formats:["qr_code"]});
+    QR.stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment"}});
+    $("qr-box").innerHTML='<div class="scan"><video id="qr-v" playsinline muted></video></div>';
+    $("qr-btn").hidden=true;
+    const v=$("qr-v");v.srcObject=QR.stream;await v.play();
+    QR.timer=setInterval(async()=>{try{const r=await det.detect(v);if(r[0]){const c=codigoDeQR(r[0].rawValue);pararQR();if(navigator.vibrate)navigator.vibrate(80);cobrar(c)}}catch(e){}},250);
+  }catch(e){pararQR();toast("No se pudo usar la cámara. Escribe el código.")}
+}
+function pararQR(){clearInterval(QR.timer);QR.timer=null;if(QR.stream){QR.stream.getTracks().forEach(t=>t.stop());QR.stream=null}}
+
+/* instalar como app */
+let INST=null;
+window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();INST=e;$("instalar").style.display="block"});
+$("instalar").onclick=async()=>{if(!INST)return;INST.prompt();await INST.userChoice;INST=null;$("instalar").style.display="none"};
+if("serviceWorker" in navigator&&location.protocol!=="file:")navigator.serviceWorker.register("sw.js").catch(()=>{});
+
+/* etiquetas */
+$("f-etq").onsubmit=e=>{e.preventDefault();
+  const d=Math.floor(+$("etq-d").value),h=Math.floor(+$("etq-h").value);
+  if(!(d>=1)||!(h>=d)||h-d>499){toast("Indica un rango válido (máximo 500 etiquetas).");return}
+  window.open(`etiquetas.html?desde=${d}&hasta=${h}`,"_blank")};
 
 /* comprobante */
 function comprobante(x){
