@@ -164,3 +164,44 @@ test('turno de caja: obligatorio para Caja, calcula efectivo esperado y diferenc
   // Punto de consumo no maneja turnos
   assert.equal((await api('POST', 'turno/abrir', { inicial: 0 }, 'u4')).status, 403);
 });
+
+test('cobro con productos: el servidor calcula el total con sus precios', async () => {
+  assert.equal((await api('POST', 'productos', { punto: 'Barra 1', nombre: 'Cerveza', precio: 25 })).status, 201);
+  assert.equal((await api('POST', 'productos', { punto: 'Barra 1', nombre: 'Agua', precio: 8.5 })).status, 201);
+  assert.equal((await api('POST', 'productos', { punto: 'Barra 1', nombre: 'Cerveza', precio: 1 })).status, 409);
+  const { body } = await api('GET', 'estado');
+  const cer = body.productos.find((p) => p.nombre === 'Cerveza'), agua = body.productos.find((p) => p.nombre === 'Agua');
+  await api('POST', 'recargas', { cod: '10', monto: 100, metodo: 'Efectivo' });
+  const antes = (await api('GET', 'estado')).body.manillas['000010'].saldo;
+  // el monto enviado se ignora cuando hay productos
+  const r = await api('POST', 'cobros', { cod: '10', punto: 'Barra 1', monto: 1, items: [{ id: cer.id, cant: 2 }, { id: agua.id, cant: 1 }] }, 'u4');
+  assert.equal(r.status, 201);
+  assert.equal(r.body.monto, 58.5);
+  assert.equal(r.body.saldo, antes - 58.5);
+  assert.equal(r.body.detalle.length, 2);
+  assert.equal((await api('POST', 'cobros', { cod: '10', punto: 'Barra 1', items: [{ id: 999999, cant: 1 }] }, 'u4')).status, 400);
+});
+
+test('consulta pública de saldo: solo estado y saldo', async () => {
+  const r = await fetch(base + 'saldo/10');
+  const j = await r.json();
+  assert.equal(r.status, 200);
+  assert.equal(j.cod, '000010');
+  assert.equal(j.cli, undefined);
+  assert.equal((await fetch(base + 'saldo/40')).status, 404); // registrada pero disponible
+});
+
+test('datos de demostración solo en un sistema vacío', async () => {
+  assert.equal((await api('POST', 'demo')).status, 409);
+  assert.equal((await api('POST', 'reset')).status, 200);
+  const r = await api('POST', 'demo');
+  assert.equal(r.status, 201);
+  const { body } = await api('GET', 'estado');
+  assert.equal(Object.keys(body.manillas).length, 60);
+  assert.ok(body.productos.length >= 10);
+  assert.ok(body.movs.every((m) => m.t <= Date.now()));
+  const sum = (t) => body.movs.filter((m) => m.tipo === t).reduce((a, m) => a + m.monto, 0);
+  const saldo = Object.values(body.manillas).reduce((a, m) => a + m.saldo, 0);
+  assert.equal(Math.round((sum('Recarga') + sum('Cobro') - saldo) * 100), 0);
+  assert.equal((await api('POST', 'demo')).status, 409);
+});

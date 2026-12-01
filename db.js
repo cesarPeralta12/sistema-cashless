@@ -80,6 +80,17 @@ CREATE TABLE IF NOT EXISTS turnos (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS turnos_uno_abierto ON turnos (usuario_id) WHERE cerrado IS NULL;
 
+-- Productos por punto de venta y detalle de cada cobro
+CREATE TABLE IF NOT EXISTS productos (
+  id     BIGSERIAL PRIMARY KEY,
+  punto  TEXT NOT NULL REFERENCES puntos(nombre) ON DELETE CASCADE,
+  nombre TEXT NOT NULL,
+  precio BIGINT NOT NULL CHECK (precio > 0),
+  creado TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (punto, nombre)
+);
+ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS detalle JSONB;
+
 CREATE TABLE IF NOT EXISTS sesiones (
   token_hash TEXT PRIMARY KEY,
   usuario_id TEXT NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,

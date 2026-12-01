@@ -188,6 +188,47 @@ table tr:not(:first-child):hover td{background:var(--surface2)}
 .kpi b{font-size:clamp(1.2rem,1.5vw,1.6rem);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kpi span{line-height:1.25}
 
+/* productos en el cobro */
+.prods{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;max-height:190px;overflow:auto}
+.prods button{font:inherit;text-align:left;border:1px solid var(--line);background:var(--surface);color:var(--fg);border-radius:10px;padding:8px 10px;cursor:pointer;line-height:1.2;position:relative}
+.prods button:hover{border-color:var(--accent)}
+.prods button small{display:block;color:var(--muted);font-family:var(--mono);font-size:.76rem;margin-top:2px}
+.prods button b{position:absolute;top:-6px;right:-6px;min-width:20px;height:20px;border-radius:99px;background:var(--signal);color:#111827;font-size:.72rem;display:grid;place-items:center;padding:0 5px}
+.cart{font-size:.82rem;color:var(--muted);display:grid;gap:2px;max-height:70px;overflow:auto}
+.cart div{display:flex;justify-content:space-between;gap:8px}
+.linkbtn{font:inherit;font-size:.8rem;background:none;border:0;color:var(--accent);cursor:pointer;padding:0;text-decoration:underline}
+/* comprobante */
+.modal{position:fixed;inset:0;z-index:40;background:rgba(8,12,21,.6);display:grid;place-items:center;padding:16px}
+.recibo{background:#fff;color:#111;width:100%;max-width:320px;border-radius:10px;padding:22px 20px;font-family:var(--mono);font-size:.84rem;box-shadow:0 30px 60px -20px rgba(0,0,0,.6)}
+.recibo h4{font-family:var(--display);font-size:1.05rem;margin:0 0 2px;text-align:center}
+.recibo .c{text-align:center;color:#555;margin:0 0 12px}
+.recibo .ln{display:flex;justify-content:space-between;gap:10px;padding:3px 0}
+.recibo hr{border:0;border-top:1px dashed #999;margin:10px 0}
+.recibo .tot{font-weight:700;font-size:.95rem}
+.recibo-acts{display:flex;gap:8px;margin-top:14px}
+.recibo-acts>*{flex:1}
+@media print{body *{visibility:hidden!important}.recibo,.recibo *{visibility:visible!important}.recibo{position:fixed;left:0;top:0;box-shadow:none}.recibo-acts{display:none!important}}
+/* estadísticas */
+.stats{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:18px;margin-top:18px}
+@media (max-width:900px){.stats{grid-template-columns:minmax(0,1fr)}}
+.mini{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:16px}
+.mini div{background:var(--surface2);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.mini span{display:block;font-size:.74rem;color:var(--muted)}
+.mini b{font-family:var(--display);font-size:1.15rem;font-variant-numeric:tabular-nums}
+.horas{display:flex;align-items:flex-end;gap:3px;height:120px;padding-bottom:18px;position:relative}
+.horas .hb{flex:1;min-width:0;position:relative;height:100%;display:flex;align-items:flex-end}
+.horas .hb i{display:block;width:100%;border-radius:3px 3px 0 0;background:linear-gradient(180deg,var(--accent),color-mix(in srgb,var(--accent) 50%,var(--signal)));min-height:2px}
+.horas .hb.cero i{background:var(--line)}
+.horas .hb em{position:absolute;bottom:-17px;left:50%;transform:translateX(-50%);font-style:normal;font-size:.62rem;color:var(--muted);font-family:var(--mono)}
+.top5{display:grid;gap:8px}
+.top5 div{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:8px;align-items:center;font-size:.88rem}
+.top5 strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
+.top5 span{width:22px;height:22px;border-radius:6px;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;font-size:.75rem;font-weight:700}
+.top5 em{font-style:normal;font-family:var(--mono);font-size:.82rem;color:var(--muted)}
+#caja td:first-child{white-space:normal}
+#caja td.num{padding-left:16px}
+.login-foot{margin-top:16px;text-align:center;font-size:.84rem;color:var(--muted)}
+.login-foot a{color:var(--accent)}
 .login{position:fixed;inset:0;z-index:30;background:var(--ink);display:grid;place-items:center;padding:24px max(16px,env(safe-area-inset-right,0px)) 24px max(16px,env(safe-area-inset-left,0px));overflow:auto}
 .login-card{width:100%;max-width:380px;background:var(--surface);border-radius:14px;padding:28px;box-shadow:0 30px 60px -20px rgba(0,0,0,.6)}
 .login-card .brand{margin-bottom:22px}
@@ -233,6 +274,10 @@ table tr:not(:first-child):hover td{background:var(--surface2)}
   <div class="grid2">
     <div class="panel"><h3>Ventas por punto</h3><div id="bars"></div></div>
     <div class="panel"><h3>Control de caja</h3><div class="tbl"><table id="caja"></table></div></div>
+  </div>
+  <div class="stats">
+    <div class="panel"><h3>Ventas por hora · últimas 24 horas</h3><div class="mini" id="st-mini"></div><div class="horas" id="st-horas"></div></div>
+    <div class="panel"><h3>Lo más vendido</h3><div class="top5" id="st-top"></div></div>
   </div>
 </section>
 
@@ -384,6 +429,17 @@ table tr:not(:first-child):hover td{background:var(--surface2)}
       <form class="row" id="f-met"><div><label for="mt-nom">Método</label><input id="mt-nom" placeholder="Ej.: Efectivo, QR, Tarjeta" autocomplete="off"></div><button class="primary" type="submit">Agregar</button></form>
       <div class="acts" id="l-mets" style="margin-top:12px"></div>
     </div>
+    <div class="panel" style="grid-column:1 / -1">
+      <h3>Productos por punto de venta</h3>
+      <form class="row" id="f-prod">
+        <div><label for="pr-pt">Punto</label><select id="pr-pt"></select></div>
+        <div><label for="pr-nom">Producto</label><input id="pr-nom" placeholder="Ej.: Cerveza" autocomplete="off"></div>
+        <div style="flex:0 1 130px"><label for="pr-pre">Precio</label><input id="pr-pre" type="number" min="0.01" step="0.01" placeholder="0"></div>
+        <button class="primary" type="submit">Agregar</button>
+      </form>
+      <div id="pr-msg" style="margin-top:8px"></div>
+      <div class="tbl" style="margin-top:12px"><table id="t-prod"></table></div>
+    </div>
     <div class="panel">
       <h3>General</h3>
       <div class="form">
@@ -394,7 +450,8 @@ table tr:not(:first-child):hover td{background:var(--surface2)}
     <div class="panel">
       <h3>Datos</h3>
       <p class="sub" style="margin:0 0 12px">Borra manillas, movimientos y configuración del servidor para todos los usuarios.</p>
-      <button class="btn danger" id="reset" type="button">Borrar todos los datos</button>
+      <div class="acts"><button class="btn" id="demo" type="button">Cargar datos de demostración</button><button class="btn danger" id="reset" type="button">Borrar todos los datos</button></div>
+      <div id="demo-msg" style="margin-top:8px"></div>
       <div id="reset-c"></div>
     </div>
   </div>
@@ -411,8 +468,10 @@ table tr:not(:first-child):hover td{background:var(--surface2)}
       <button class="primary" type="submit" id="lg-b">Ingresar</button>
       <div id="lg-msg"></div>
     </form>
+    <p class="login-foot">¿Eres cliente? <a href="saldo.html">Consulta el saldo de tu manilla</a></p>
   </div>
 </div>
+<div class="modal" id="modal" hidden></div>
 <div class="toast" id="toast" hidden role="status"></div>
 
 <script>
@@ -495,7 +554,7 @@ $("lg-ver").onclick=()=>{const i=$("lg-c");i.type=i.type==="password"?"text":"pa
 ponerOjo($("lg-ver"),$("lg-c"));
 $("f-login").onsubmit=async e=>{e.preventDefault();$("lg-b").disabled=true;msg("lg-msg","");
   try{YO=await api("POST","login",{usuario:$("lg-u").value,clave:$("lg-c").value});
-    $("login").hidden=true;C={paso:0,punto:"",monto:""};vista="inicio";await cargar();renderSesion();renderAll();toast("Hola, "+esc(YO.nombre))}
+    $("login").hidden=true;C={paso:0,punto:"",monto:"",items:{},libre:false};vista="inicio";await cargar();renderSesion();renderAll();toast("Hola, "+esc(YO.nombre))}
   catch(x){msg("lg-msg",esc(x.message),1);$("lg-c").value="";$("lg-c").focus()}
   $("lg-b").disabled=false};
 $("salir").onclick=async()=>{try{await api("POST","logout")}catch(e){}mostrarLogin()};
@@ -581,7 +640,9 @@ $("f-rec").onsubmit=async e=>{e.preventDefault();
   const k=norm($("rc-cod").value),monto=$("rc-monto").value;
   const r=await accion(()=>api("POST","recargas",{cod:k,monto,metodo:$("rc-met").value}),
     {el:"rc-msg",ok:r=>`✓ Recarga registrada · #${esc(r.cod)} · ${money(r.antes)} → <strong>${money(r.saldo)}</strong>`});
-  if(r){$("rc-monto").value="";toast("Recarga de <b>"+money(r.saldo-r.antes)+"</b> registrada")}
+  if(r){$("rc-monto").value="";toast("Recarga de <b>"+money(r.saldo-r.antes)+"</b> registrada");
+    $("rc-msg").insertAdjacentHTML("beforeend",`<button class="btn sm" type="button" id="rc-ver" style="margin-top:8px">Ver comprobante</button>`);
+    $("rc-ver").onclick=()=>comprobante({tipo:"Recarga",id:r.id,t:r.t,cod:r.cod,monto:r.monto,saldo:r.saldo,metodo:r.metodo,op:yo().nombre})}
 };
 function renderTurno(){
   const box=$("turno-box"),r=yo().rol;
@@ -609,22 +670,33 @@ function renderRecargas(){
 }
 
 /* cobro */
-let C={paso:0,punto:"",monto:""};
+let C={paso:0,punto:"",monto:"",items:{},libre:false};
+const prodsDe=p=>(D.productos||[]).filter(x=>x.punto===p);
+function totalItems(){return r2(Object.entries(C.items).reduce((a,[id,n])=>{const pr=(D.productos||[]).find(x=>x.id===+id);return a+(pr?pr.precio*n:0)},0))}
 function phoneUI(){
   const P=$("phone");
   if(!D.puntos.length){P.innerHTML=`<div class="empty"><b>No hay puntos de consumo</b>Un administrador debe crearlos en Configuración.</div>`;return}
-  if(!D.puntos.includes(C.punto)) C.punto=D.puntos[0];
+  if(!D.puntos.includes(C.punto)){C.punto=D.puntos[0];C.items={}}
   const top=`<div class="top"><span>${esc(yo().nombre)}</span><span>${esc(C.punto)}</span></div>`;
+  const lista=prodsDe(C.punto),conProd=lista.length&&!C.libre;
   if(C.paso===0){
+    const total=conProd?totalItems():+C.monto||0;
     P.innerHTML=top+`<div><label for="pp">Punto de venta</label><select id="pp">${D.puntos.map(p=>`<option ${p===C.punto?"selected":""}>${esc(p)}</option>`).join("")}</select></div>
-    <label>Monto a cobrar</label><div class="amount">${esc(D.moneda)} ${C.monto||"0"}</div>
-    <div class="keys">${[1,2,3,4,5,6,7,8,9,"C",0,"⌫"].map(k=>`<button type="button" data-k="${k}">${k}</button>`).join("")}</div>
-    <button class="primary" id="go" ${+C.monto>0?"":"disabled"}>Cobrar</button>`;
-    $("pp").onchange=e=>{C.punto=e.target.value;phoneUI()};
+    ${conProd?`<div class="prods">${lista.map(x=>`<button type="button" data-pid="${x.id}">${esc(x.nombre)}<small>${money(x.precio)}</small>${C.items[x.id]?`<b>${C.items[x.id]}</b>`:""}</button>`).join("")}</div>
+      <div class="cart">${Object.entries(C.items).map(([id,n])=>{const x=lista.find(y=>y.id===+id);return x?`<div><span>${n} × ${esc(x.nombre)}</span><span>${money(x.precio*n)}</span></div>`:""}).join("")}</div>`:""}
+    <div class="amount">${esc(D.moneda)} ${conProd?total.toLocaleString("es-BO"):(C.monto||"0")}</div>
+    ${conProd?"":`<div class="keys">${[1,2,3,4,5,6,7,8,9,"C",0,"⌫"].map(k=>`<button type="button" data-k="${k}">${k}</button>`).join("")}</div>`}
+    <div class="acts" style="justify-content:space-between">${lista.length?`<button type="button" class="linkbtn" id="modo">${C.libre?"Elegir productos":"Monto libre"}</button>`:"<span></span>"}${conProd&&Object.keys(C.items).length?`<button type="button" class="linkbtn" id="limpiar">Limpiar</button>`:""}</div>
+    <button class="primary" id="go" ${total>0?"":"disabled"}>Cobrar</button>`;
+    $("pp").onchange=e=>{C.punto=e.target.value;C.items={};C.monto="";phoneUI()};
+    P.querySelectorAll("[data-pid]").forEach(b=>b.onclick=()=>{C.items[b.dataset.pid]=(C.items[b.dataset.pid]||0)+1;phoneUI()});
     P.querySelectorAll("[data-k]").forEach(b=>b.onclick=()=>{const k=b.dataset.k;if(k==="C")C.monto="";else if(k==="⌫")C.monto=C.monto.slice(0,-1);else if(C.monto.length<6&&!(C.monto===""&&k==="0"))C.monto+=k;phoneUI()});
+    if($("modo"))$("modo").onclick=()=>{C.libre=!C.libre;C.items={};C.monto="";phoneUI()};
+    if($("limpiar"))$("limpiar").onclick=()=>{C.items={};phoneUI()};
     $("go").onclick=()=>{C.paso=1;C.idem=(crypto.randomUUID?crypto.randomUUID():Date.now()+"-"+Math.random());phoneUI()};
   }else if(C.paso===1){
-    P.innerHTML=top+`<div class="amount">${esc(D.moneda)} ${C.monto}</div><div class="tap">Acerque la manilla</div>
+    const total=conProd?totalItems():+C.monto;
+    P.innerHTML=top+`<div class="amount">${esc(D.moneda)} ${total.toLocaleString("es-BO")}</div><div class="tap">Acerque la manilla</div>
     <form id="f-leer" class="form"><div><label for="lee">Simular lectura NFC: código</label><input id="lee" class="mono" placeholder="000001" autocomplete="off"></div>
     <button class="primary" type="submit" id="leer-btn">Leer manilla</button></form><button class="btn" id="back" type="button">Cancelar</button>`;
     $("back").onclick=()=>{C.paso=0;phoneUI()};
@@ -632,18 +704,43 @@ function phoneUI(){
   }
 }
 async function cobrar(k){
-  const monto=+C.monto;let h;
+  const conProd=prodsDe(C.punto).length&&!C.libre;
+  const body=conProd?{cod:k,punto:C.punto,idem:C.idem,items:Object.entries(C.items).map(([id,cant])=>({id:+id,cant}))}:{cod:k,monto:+C.monto,punto:C.punto,idem:C.idem};
+  let h,ok=null;
   try{
-    const r=await api("POST","cobros",{cod:k,monto,punto:C.punto,idem:C.idem});
-    h=`<div class="result ok"><b>✓ Pago aprobado</b><table style="margin-top:8px"><tr><td>Manilla</td><td class="num mono">#${esc(r.cod)}</td></tr><tr><td>Saldo anterior</td><td class="num">${money(r.antes)}</td></tr><tr><td>Consumo</td><td class="num">${money(monto)}</td></tr><tr><td><strong>Saldo nuevo</strong></td><td class="num"><strong>${money(r.saldo)}</strong></td></tr></table></div>`;
-    toast(`Pago aprobado · <b>${money(monto)}</b> en ${esc(C.punto)}`);
+    const r=await api("POST","cobros",body);ok=r;
+    h=`<div class="result ok"><b>✓ Pago aprobado</b><table style="margin-top:8px"><tr><td>Manilla</td><td class="num mono">#${esc(r.cod)}</td></tr><tr><td>Saldo anterior</td><td class="num">${money(r.antes)}</td></tr><tr><td>Consumo</td><td class="num">${money(r.antes-r.saldo)}</td></tr><tr><td><strong>Saldo nuevo</strong></td><td class="num"><strong>${money(r.saldo)}</strong></td></tr></table></div>`;
+    toast(`Pago aprobado · <b>${money(r.antes-r.saldo)}</b> en ${esc(C.punto)}`);
   }catch(e){h=`<div class="result bad"><b>Rechazado</b>${esc(e.message)}</div>`}
   C.paso=2;
-  $("phone").innerHTML=`<div class="top"><span>${esc(yo().nombre)}</span><span>${esc(C.punto)}</span></div>`+h+`<button class="primary" id="nuevo">Nuevo cobro</button>`;
-  $("nuevo").onclick=()=>{C.paso=0;C.monto="";phoneUI()};
+  $("phone").innerHTML=`<div class="top"><span>${esc(yo().nombre)}</span><span>${esc(C.punto)}</span></div>`+h+(ok&&ok.id?`<button class="btn" id="ver-rec">Ver comprobante</button>`:"")+`<button class="primary" id="nuevo">Nuevo cobro</button>`;
+  if(ok&&ok.id)$("ver-rec").onclick=()=>comprobante({tipo:"Cobro",id:ok.id,t:ok.t,cod:ok.cod,monto:ok.antes-ok.saldo,saldo:ok.saldo,punto:C.punto,op:yo().nombre,detalle:ok.detalle});
+  $("nuevo").onclick=()=>{C.paso=0;C.monto="";C.items={};phoneUI()};
   try{await cargar()}catch(e){}
   renderAll();
 }
+
+/* comprobante */
+function comprobante(x){
+  const f=new Date(x.t||Date.now());
+  const det=(x.detalle||[]).map(d=>`<div class="ln"><span>${d.cant} × ${esc(d.nombre)}</span><span>${money(d.precio*d.cant)}</span></div>`).join("");
+  $("modal").innerHTML=`<div class="recibo" role="dialog" aria-label="Comprobante">
+    <h4>Sistema Cashless</h4><p class="c">Comprobante de ${x.tipo.toLowerCase()} · N.º ${x.id}</p>
+    <div class="ln"><span>Fecha</span><span>${f.toLocaleDateString("es-BO")} ${f.toLocaleTimeString("es-BO",{hour:"2-digit",minute:"2-digit"})}</span></div>
+    <div class="ln"><span>Manilla</span><span>#${esc(x.cod)}</span></div>
+    <div class="ln"><span>${x.tipo==="Cobro"?"Punto":"Método"}</span><span>${esc(x.tipo==="Cobro"?x.punto:x.metodo)}</span></div>
+    <div class="ln"><span>Atendió</span><span>${esc(x.op)}</span></div>
+    ${det?`<hr>${det}`:""}<hr>
+    <div class="ln tot"><span>${x.tipo==="Cobro"?"Total cobrado":"Monto recargado"}</span><span>${money(x.monto)}</span></div>
+    <div class="ln"><span>Saldo actual</span><span>${money(x.saldo)}</span></div>
+    <hr><p class="c" style="margin:0">Gracias por su visita</p>
+    <div class="recibo-acts"><button class="btn" type="button" id="rc-print">Imprimir</button><button class="primary" type="button" id="rc-close">Cerrar</button></div></div>`;
+  $("modal").hidden=false;
+  $("rc-close").onclick=()=>$("modal").hidden=true;
+  $("rc-print").onclick=()=>window.print();
+  $("modal").onclick=e=>{if(e.target.id==="modal")$("modal").hidden=true};
+}
+document.addEventListener("keydown",e=>{if(e.key==="Escape")$("modal").hidden=true});
 
 /* cierre */
 $("f-cie").onsubmit=e=>{e.preventDefault();renderCierre(norm($("ci-cod").value))};
@@ -729,7 +826,7 @@ function renderConfig(){
 $("cf-mon").onchange=e=>accion(()=>api("PUT","config",{moneda:e.target.value.trim()||"Bs"}));
 $("reset").onclick=()=>{$("reset-c").innerHTML=`<div class="confirm"><span>¿Borrar manillas, movimientos y configuración? No se puede deshacer.</span><button class="btn danger" id="rs-y">Sí, borrar</button><button class="btn" id="rs-n">Cancelar</button></div>`;
   $("rs-n").onclick=()=>$("reset-c").innerHTML="";
-  $("rs-y").onclick=async()=>{const r=await accion(()=>api("POST","reset"),{ok:"Datos borrados"});$("reset-c").innerHTML="";if(r){C={paso:0,punto:"",monto:""};renderSesion()}}};
+  $("rs-y").onclick=async()=>{const r=await accion(()=>api("POST","reset"),{ok:"Datos borrados"});$("reset-c").innerHTML="";if(r){C={paso:0,punto:"",monto:"",items:{},libre:false};renderSesion()}}};
 
 const PERM=[
   ["Ver resumen y control de caja",["admin","supervisor","contador"]],
@@ -747,7 +844,38 @@ function renderPerm(){
   $("t-perm").innerHTML=`<tr><th>Acción</th>${R.map(r=>`<th style="text-align:center">${ROL[r]}</th>`).join("")}</tr>`+
     PERM.map(([a,rs])=>`<tr><td>${a}</td>${R.map(r=>`<td style="text-align:center">${rs.includes(r)?'<span class="pill p-ok">Sí</span>':'<span style="color:var(--muted)">—</span>'}</td>`).join("")}</tr>`).join("");
 }
-function renderAll(){renderPerm();renderInicio();renderManillas();renderTurno();renderRecargas();renderReportes();renderConfig();renderCierre();if(C.paso===0)phoneUI()}
+function renderProductos(){
+  const v=$("pr-pt").value;
+  $("pr-pt").innerHTML=D.puntos.length?D.puntos.map(p=>`<option ${p===v?"selected":""}>${esc(p)}</option>`).join(""):`<option value="">Primero crea un punto</option>`;
+  const L=D.productos||[];
+  $("t-prod").innerHTML=`<tr><th>Punto</th><th>Producto</th><th class="num">Precio</th><th></th></tr>`+(L.length?L.map(x=>`<tr><td>${esc(x.punto)}</td><td>${esc(x.nombre)}</td><td class="num">${money(x.precio)}</td><td><button class="btn sm danger" data-dpr="${x.id}">Quitar</button></td></tr>`).join(""):emptyRow(4,"Sin productos","Opcional: con productos, el cobro se hace tocando el producto en lugar de escribir el monto."));
+  $("t-prod").querySelectorAll("[data-dpr]").forEach(b=>b.onclick=()=>accion(()=>api("DELETE",`productos/${b.dataset.dpr}`),{ok:"Producto quitado"}));
+  $("demo").hidden=Object.keys(D.manillas).length>0||D.movs.length>0||D.puntos.length>0;
+}
+$("f-prod").onsubmit=async e=>{e.preventDefault();
+  const r=await accion(()=>api("POST","productos",{punto:$("pr-pt").value,nombre:$("pr-nom").value,precio:$("pr-pre").value}),{el:"pr-msg",ok:"✓ Producto agregado"});
+  if(r){$("pr-nom").value="";$("pr-pre").value="";$("pr-nom").focus()}};
+$("demo").onclick=()=>accion(()=>api("POST","demo"),{el:"demo-msg",ok:r=>`✓ Demo cargada: ${r.manillas} manillas (${r.activas} activas), ${r.movimientos} movimientos, 3 puntos con productos. Para quitarla usa "Borrar todos los datos".`});
+
+function renderStats(){
+  const hoy=fechaLocal(Date.now());
+  const anu=new Set(D.movs.filter(m=>m.anula).map(m=>m.anula));
+  const C0=D.movs.filter(m=>m.tipo==="Cobro"&&m.t>=Date.now()-864e5&&!anu.has(m.id));
+  const tot=C0.reduce((a,m)=>a-m.monto,0);
+  const porHora=Array(24).fill(0);C0.forEach(m=>porHora[new Date(m.t).getHours()]-=m.monto);
+  const pico=porHora.indexOf(Math.max(...porHora));
+  $("st-mini").innerHTML=[["Cobros (24 h)",C0.length],["Ticket promedio",money(C0.length?r2(tot/C0.length):0)],["Hora pico",C0.length?String(pico).padStart(2,"0")+":00":"—"]].map(([a,b])=>`<div><span>${a}</span><b>${b}</b></div>`).join("");
+  const act=porHora.map((v,i)=>v>0?i:-1).filter(i=>i>=0);
+  const desde=act.length?Math.max(0,Math.min(...act)-1):8,hasta=act.length?Math.min(23,Math.max(...act)+1):20;
+  const mx=Math.max(1,...porHora);
+  let hb="";for(let i=desde;i<=hasta;i++)hb+=`<div class="hb ${porHora[i]?"":"cero"}" title="${String(i).padStart(2,"0")}:00 · ${money(porHora[i])}"><i style="height:${porHora[i]/mx*100}%"></i>${(i-desde)%2===0?`<em>${i}h</em>`:""}</div>`;
+  $("st-horas").innerHTML=C0.length?hb:`<div class="empty" style="width:100%"><b>Sin cobros en las últimas 24 horas</b>El gráfico se llena con cada venta.</div>`;
+  const prod={};D.movs.filter(m=>m.tipo==="Cobro"&&!anu.has(m.id)&&m.detalle).forEach(m=>m.detalle.forEach(d=>{const k=d.nombre;prod[k]=prod[k]||{n:0,v:0};prod[k].n+=d.cant;prod[k].v+=d.precio*d.cant}));
+  const top=Object.entries(prod).sort((a,b)=>b[1].v-a[1].v).slice(0,5);
+  $("st-top").innerHTML=top.length?top.map(([n,x],i)=>`<div><span>${i+1}</span><strong>${esc(n)} <em>× ${x.n}</em></strong><em>${money(x.v)}</em></div>`).join(""):`<div class="empty"><b>Sin productos vendidos</b>Carga productos en Configuración para ver el ranking.</div>`;
+}
+
+function renderAll(){renderProductos();renderStats();renderPerm();renderInicio();renderManillas();renderTurno();renderRecargas();renderReportes();renderConfig();renderCierre();if(C.paso===0)phoneUI()}
 
 /* arranque */
 (async()=>{
