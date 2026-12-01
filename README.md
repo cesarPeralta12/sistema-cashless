@@ -25,6 +25,26 @@ Sistema cashless independiente con manillas NFC: servidor (Node.js + Express) y 
 - **Turno de caja** (Caja / Recepción; opcional para el Administrador, desde Recargas): se abre con el efectivo inicial; las recargas y devoluciones quedan asociadas al turno; al cerrar se declara el efectivo contado y se calcula la diferencia. Cuenta como efectivo todo método de recarga cuyo nombre contenga "efectivo". El perfil Caja no puede recargar ni devolver sin turno abierto.
 - **Exportar a Excel** (Reportes): descarga los movimientos filtrados en CSV (separador `;`).
 
+## Productos, comprobantes y estadísticas
+
+- **Productos por punto de venta** (Configuración): nombre y precio, editables. En el cobro se tocan los productos y el servidor calcula el total con los precios guardados. También existe "Monto libre".
+- **Comprobante** de recarga y de cobro, para mostrar o imprimir.
+- **Estadísticas** en Inicio: ventas por hora (últimas 24 h), cobros, ticket promedio, hora pico y los 5 productos más vendidos.
+- **Datos de demostración** (Configuración → Datos): solo en un sistema vacío; se quitan con "Borrar todos los datos".
+
+## Celular, QR y consulta de saldo
+
+- La pantalla se adapta al celular y se puede **instalar como app** (botón "Instalar app", solo en celulares y tablets).
+- **Escanear QR** de la manilla con la cámara para cobrar (Chrome en Android, requiere HTTPS) o escribir el código.
+- **Etiquetas QR** imprimibles por rango (Manillas). El QR abre `saldo.html?c=CODIGO`.
+- **`/saldo.html`**: el cliente consulta estado y saldo de su manilla, sin nombre ni historial, con límite de 20 consultas por minuto por IP.
+
+## Edición, ficha de manilla y auditoría
+
+- Se pueden **editar** productos (nombre y precio), **renombrar** puntos (sus productos se actualizan) y editar nombre y perfil de usuarios. Si un usuario pasa de PIN a contraseña o al revés, queda sin clave hasta que se le asigne una nueva.
+- **Ficha de manilla**: al tocar un código se ve el cliente, el saldo y todo su historial.
+- **Registro de auditoría** (Reportes): creación, edición y borrado de puntos, productos, tipos, métodos y usuarios; cambios de clave, moneda y políticas; anulaciones; bloqueos por intentos fallidos; carga de demo y borrado de datos. No se borra con "Borrar todos los datos".
+
 ## Ejecutar en local
 
 ```
@@ -77,3 +97,9 @@ Las pruebas borran y recrean las tablas de esa base: usa una base solo para prue
 | POST | /api/cierre/:cod | Admin, Supervisor, Caja |
 | POST | /api/movimientos/:id/anular | Admin, Supervisor |
 | POST | /api/turno/abrir · /api/turno/cerrar | Admin, Caja |
+| POST/PUT/DELETE | /api/productos | Administrador |
+| PUT | /api/puntos/:nombre · /api/tipos/:nombre · /api/metodos/:nombre · /api/usuarios/:id | Administrador |
+| GET | /api/manillas/:cod (ficha) | Admin, Supervisor, Caja, Contador |
+| GET | /api/auditoria | Admin, Supervisor, Contador |
+| GET | /api/saldo/:cod | público |
+| POST | /api/demo | Administrador |

@@ -255,6 +255,14 @@ table tr:not(:first-child):hover td{background:var(--surface2)}
 .btn.qr{display:flex;align-items:center;justify-content:center;gap:8px;width:100%}
 .btn.qr svg{width:18px;height:18px}
 .install{display:none;margin-top:10px}
+.ficha{background:var(--surface);color:var(--fg);width:100%;max-width:640px;max-height:86vh;overflow:auto;border-radius:14px;padding:22px 24px;box-shadow:0 30px 60px -20px rgba(0,0,0,.6)}
+.ficha header{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:14px}
+.ficha h4{font-family:var(--display);font-size:1.3rem;margin:0}
+.ficha .mini{grid-template-columns:repeat(3,minmax(0,1fr))}
+.codlink{background:none;border:0;padding:0;font:inherit;color:var(--accent);cursor:pointer;text-decoration:underline dotted;text-underline-offset:3px}
+.inline-edit{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-top:8px;padding:12px;border-radius:10px;background:var(--surface2);border:1px solid var(--line)}
+.inline-edit>div{flex:1 1 140px}
+.inline-edit .btn,.inline-edit .primary{flex:0 0 auto}
 .login{position:fixed;inset:0;z-index:30;background:var(--ink);display:grid;place-items:center;padding:24px max(16px,env(safe-area-inset-right,0px)) 24px max(16px,env(safe-area-inset-left,0px));overflow:auto}
 .login-card{width:100%;max-width:380px;background:var(--surface);border-radius:14px;padding:28px;box-shadow:0 30px 60px -20px rgba(0,0,0,.6)}
 .login-card .brand{margin-bottom:22px}
@@ -424,6 +432,11 @@ table tr:not(:first-child):hover td{background:var(--surface2)}
     <h3>Cierres de turno de caja</h3>
     <div class="tbl"><table id="t-turnos"></table></div>
   </div>
+  <div class="panel" style="margin-top:18px">
+    <h3>Registro de auditoría</h3>
+    <p class="sub" style="margin:0 0 12px">Cambios de configuración, usuarios, precios, anulaciones y bloqueos: quién, qué y cuándo.</p>
+    <div class="tbl"><table id="t-aud"></table></div>
+  </div>
 </section>
 
 <section id="v-config" hidden>
@@ -434,6 +447,7 @@ table tr:not(:first-child):hover td{background:var(--surface2)}
       <h3>Puntos de consumo</h3>
       <form class="row" id="f-punto"><div><label for="pt-nom">Nombre</label><input id="pt-nom" placeholder="Ej.: Barra 1" autocomplete="off"></div><button class="primary" type="submit">Agregar</button></form>
       <div class="tbl" style="margin-top:12px"><table id="t-pt"></table></div>
+      <div id="pt-msg"></div>
     </div>
     <div class="panel">
       <h3>Usuarios y permisos</h3>
@@ -589,7 +603,7 @@ $("f-login").onsubmit=async e=>{e.preventDefault();$("lg-b").disabled=true;msg("
   catch(x){msg("lg-msg",esc(x.message),1);$("lg-c").value="";$("lg-c").focus()}
   $("lg-b").disabled=false};
 $("salir").onclick=async()=>{try{await api("POST","logout")}catch(e){}mostrarLogin()};
-document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>{show(b.dataset.v);refrescar()});
+document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>{show(b.dataset.v);refrescar().then(renderAuditoria)});
 
 /* inicio */
 function totales(){
@@ -646,7 +660,7 @@ function renderManillas(){
   $("t-man").innerHTML=`<tr><th>Manilla</th><th>Cliente</th><th>Tipo</th><th class="num">Saldo</th><th>Estado</th><th></th></tr>`+
     (Object.keys(D.manillas).length===0?emptyRow(6,"No hay manillas registradas","Registra un rango de códigos para empezar."):
      L.length===0?emptyRow(6,"Sin resultados"):
-     L.slice(0,100).map(m=>`<tr><td class="mono">#${esc(m.cod)}</td><td>${esc(m.cli||"—")}</td><td>${esc(m.tipo||"—")}</td><td class="num">${money(m.saldo)}</td><td>${pill(m.est)}</td><td><div class="acts">${
+     L.slice(0,100).map(m=>`<tr><td class="mono"><button class="codlink" data-ficha="${esc(m.cod)}">#${esc(m.cod)}</button></td><td>${esc(m.cli||"—")}</td><td>${esc(m.tipo||"—")}</td><td class="num">${money(m.saldo)}</td><td>${pill(m.est)}</td><td><div class="acts">${
        m.est==="Activa"?`<button class="btn sm danger" data-blq="${esc(m.cod)}">Bloquear</button>`:
        m.est==="Bloqueada"?`<button class="btn sm" data-tras="${esc(m.cod)}">Reponer manilla</button>`:
        m.est==="Cerrada"?`<button class="btn sm" data-lib="${esc(m.cod)}">Liberar</button>`:""}</div></td></tr>`).join("")+
@@ -783,6 +797,29 @@ $("f-etq").onsubmit=e=>{e.preventDefault();
   if(!(d>=1)||!(h>=d)||h-d>499){toast("Indica un rango válido (máximo 500 etiquetas).");return}
   window.open(`etiquetas.html?desde=${d}&hasta=${h}`,"_blank")};
 
+/* ficha de manilla */
+async function ficha(cod){
+  let f;try{f=await api("GET","manillas/"+encodeURIComponent(cod))}catch(e){toast(esc(e.message));return}
+  const rec=f.movs.filter(m=>m.tipo==="Recarga").reduce((a,m)=>a+m.monto,0);
+  const anu=new Set(f.movs.filter(m=>m.anula).map(m=>m.anula));
+  const gas=f.movs.filter(m=>m.tipo==="Cobro"&&!anu.has(m.id)).reduce((a,m)=>a-m.monto,0);
+  $("modal").innerHTML=`<div class="ficha" role="dialog" aria-label="Ficha de manilla">
+    <header><div><h4>Manilla #${esc(f.cod)}</h4><span class="sub" style="margin:0">${esc(f.cli||"Sin nombre")}${f.tipo?" · "+esc(f.tipo):""}</span></div>${pill(f.est)}</header>
+    <div class="mini"><div><span>Saldo actual</span><b>${money(f.saldo)}</b></div><div><span>Total recargado</span><b>${money(rec)}</b></div><div><span>Total gastado</span><b>${money(gas)}</b></div></div>
+    <div class="tbl"><table><tr><th>Fecha</th><th>Movimiento</th><th>Punto</th><th>Operador</th><th class="num">Monto</th></tr>${f.movs.length?f.movs.map(m=>`<tr><td>${new Date(m.t).toLocaleString("es-BO",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})}</td><td>${m.tipo}${anu.has(m.id)?' <span class="pill p-warn">Anulado</span>':""}${m.met?" · "+esc(m.met):""}${m.detalle?`<br><small style="color:var(--muted)">${m.detalle.map(d=>d.cant+" × "+esc(d.nombre)).join(", ")}</small>`:""}${m.motivo?`<br><small style="color:var(--muted)">${esc(m.motivo)}</small>`:""}</td><td>${esc(m.punto)}</td><td>${esc(m.op)}</td><td class="num ${m.monto>0?"plus":"minus"}">${m.monto>0?"+ ":"− "}${money(Math.abs(m.monto))}</td></tr>`).join(""):emptyRow(5,"Sin movimientos")}</table></div>
+    <div class="recibo-acts"><button class="primary" type="button" id="fi-close">Cerrar</button></div></div>`;
+  $("modal").hidden=false;$("fi-close").onclick=()=>$("modal").hidden=true;
+  $("modal").onclick=e=>{if(e.target.id==="modal")$("modal").hidden=true};
+}
+document.addEventListener("click",e=>{const b=e.target.closest("[data-ficha]");if(b){e.preventDefault();ficha(b.dataset.ficha)}});
+
+/* auditoría */
+async function renderAuditoria(){
+  if(vista!=="reportes")return;
+  let L=[];try{L=await api("GET","auditoria")}catch(e){return}
+  $("t-aud").innerHTML=`<tr><th>Fecha y hora</th><th>Usuario</th><th>Acción</th><th>Detalle</th></tr>`+(L.length?L.slice(0,200).map(a=>`<tr><td>${new Date(a.t).toLocaleString("es-BO",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})}</td><td>${esc(a.usuario)}</td><td>${esc(a.accion)}</td><td style="white-space:normal;min-width:220px">${esc(a.detalle||"")}</td></tr>`).join(""):emptyRow(4,"Sin registros todavía","Aquí aparecerán los cambios de configuración y las acciones sensibles."));
+}
+
 /* comprobante */
 function comprobante(x){
   const f=new Date(x.t||Date.now());
@@ -836,7 +873,7 @@ function renderReportes(){
   const anulados=new Set(D.movs.filter(m=>m.anula).map(m=>m.anula));
   const puedeAnular=["admin","supervisor"].includes(yo().rol);
   REP=L;
-  $("t-movs").innerHTML=`<tr><th>Fecha y hora</th><th>Tipo</th><th>Manilla</th><th>Punto</th><th>Operador</th><th class="num">Monto</th><th></th></tr>`+(L.length?L.slice(0,300).map(m=>`<tr><td>${new Date(m.t).toLocaleString("es-BO",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})}</td><td>${m.tipo}${m.met?" · "+esc(m.met):""}${m.motivo?` <span style="color:var(--muted)">· ${esc(m.motivo)}</span>`:""}</td><td class="mono">#${esc(m.cod)}</td><td>${esc(m.punto)}</td><td>${esc(m.op)}</td><td class="num ${m.monto>0?"plus":"minus"}">${m.monto>0?"+ ":"− "}${money(Math.abs(m.monto))}</td><td>${m.tipo==="Cobro"?(anulados.has(m.id)?'<span class="pill p-warn">Anulado</span>':puedeAnular?`<button class="btn sm danger" data-anu="${m.id}">Anular</button>`:""):""}</td></tr>`).join(""):emptyRow(7,"Sin movimientos","Las recargas, cobros y devoluciones aparecerán aquí."));
+  $("t-movs").innerHTML=`<tr><th>Fecha y hora</th><th>Tipo</th><th>Manilla</th><th>Punto</th><th>Operador</th><th class="num">Monto</th><th></th></tr>`+(L.length?L.slice(0,300).map(m=>`<tr><td>${new Date(m.t).toLocaleString("es-BO",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})}</td><td>${m.tipo}${m.met?" · "+esc(m.met):""}${m.motivo?` <span style="color:var(--muted)">· ${esc(m.motivo)}</span>`:""}</td><td class="mono"><button class="codlink" data-ficha="${esc(m.cod)}">#${esc(m.cod)}</button></td><td>${esc(m.punto)}</td><td>${esc(m.op)}</td><td class="num ${m.monto>0?"plus":"minus"}">${m.monto>0?"+ ":"− "}${money(Math.abs(m.monto))}</td><td>${m.tipo==="Cobro"?(anulados.has(m.id)?'<span class="pill p-warn">Anulado</span>':puedeAnular?`<button class="btn sm danger" data-anu="${m.id}">Anular</button>`:""):""}</td></tr>`).join(""):emptyRow(7,"Sin movimientos","Las recargas, cobros y devoluciones aparecerán aquí."));
   $("t-movs").querySelectorAll("[data-anu]").forEach(b=>b.onclick=()=>{
     const m=D.movs.find(x=>x.id===+b.dataset.anu);
     $("anu-box").innerHTML=`<div class="panel" style="margin-bottom:14px;box-shadow:none"><h3>Anular cobro de ${money(-m.monto)} · manilla #${esc(m.cod)} · ${esc(m.punto)}</h3><form class="row" id="f-anu"><div><label for="anu-mot">Motivo (obligatorio)</label><input id="anu-mot" placeholder="Ej.: monto digitado mal" maxlength="120" autocomplete="off"></div><button class="primary" type="submit">Anular y devolver saldo</button><button class="btn" type="button" id="anu-x">Cancelar</button></form><div id="anu-msg" style="margin-top:8px"></div></div>`;
@@ -871,10 +908,25 @@ $("f-user").onsubmit=async e=>{e.preventDefault();const n=$("us-nom").value.trim
 function chips(id,arr,ruta){$(id).innerHTML=D[arr].length?D[arr].map(v=>`<span class="pill p-mute">${esc(v)} <button class="btn sm" data-del="${esc(v)}" aria-label="Quitar ${esc(v)}">×</button></span>`).join(""):`<span class="sub" style="margin:0">Ninguno todavía.</span>`;
   $(id).querySelectorAll("[data-del]").forEach(b=>b.onclick=()=>accion(()=>api("DELETE",`${ruta}/${encodeURIComponent(b.dataset.del)}`)))}
 function renderConfig(){
-  $("t-pt").innerHTML=`<tr><th>Punto</th><th class="num">Ventas</th><th></th></tr>`+(D.puntos.length?D.puntos.map(p=>`<tr><td>${esc(p)}</td><td class="num">${money(D.movs.filter(m=>m.tipo==="Cobro"&&m.punto===p).reduce((a,m)=>a-m.monto,0))}</td><td><button class="btn sm danger" data-dp="${esc(p)}">Quitar</button></td></tr>`).join(""):emptyRow(3,"Sin puntos de consumo","Ej.: Barra 1, Comidas, Tienda."));
+  $("t-pt").innerHTML=`<tr><th>Punto</th><th class="num">Ventas</th><th></th></tr>`+(D.puntos.length?D.puntos.map(p=>`<tr><td>${esc(p)}</td><td class="num">${money(D.movs.filter(m=>m.tipo==="Cobro"&&m.punto===p).reduce((a,m)=>a-m.monto,0))}</td><td><div class="acts"><button class="btn sm" data-ep="${esc(p)}">Renombrar</button><button class="btn sm danger" data-dp="${esc(p)}">Quitar</button></div></td></tr>`).join(""):emptyRow(3,"Sin puntos de consumo","Ej.: Barra 1, Comidas, Tienda."));
   $("t-pt").querySelectorAll("[data-dp]").forEach(b=>b.onclick=()=>accion(()=>api("DELETE",`puntos/${encodeURIComponent(b.dataset.dp)}`)));
-  $("t-us").innerHTML=`<tr><th>Nombre</th><th>Perfil</th><th>Acceso</th><th></th></tr>`+D.usuarios.map(u=>`<tr><td>${esc(u.nombre)}</td><td>${ROL[u.rol]}</td><td>${u.bloqueado?'<span class="pill p-bad">Bloqueado</span>':u.activo?'<span class="pill p-ok">Activo</span>':'<span class="pill p-warn">Sin clave</span>'}</td><td><div class="acts"><button class="btn sm" data-cl="${esc(u.id)}">${u.activo?(PIN_ROLES.includes(u.rol)?"Cambiar PIN":"Cambiar contraseña"):(PIN_ROLES.includes(u.rol)?"Asignar PIN":"Asignar contraseña")}</button>${u.id==="u1"?"":`<button class="btn sm danger" data-du="${esc(u.id)}">Quitar</button>`}</div></td></tr>`).join("");
+  $("t-pt").querySelectorAll("[data-ep]").forEach(b=>b.onclick=()=>{
+    const p=b.dataset.ep;
+    $("pt-msg").innerHTML=`<form class="inline-edit" id="f-ep"><div><label for="ep-n">Nuevo nombre para ${esc(p)}</label><input id="ep-n" value="${esc(p)}" autocomplete="off"></div><button class="primary" type="submit">Guardar</button><button class="btn" type="button" id="ep-x">Cancelar</button></form><div id="ep-m" style="margin-top:6px"></div>`;
+    $("ep-n").focus();$("ep-x").onclick=()=>$("pt-msg").innerHTML="";
+    $("f-ep").onsubmit=async e=>{e.preventDefault();const r=await accion(()=>api("PUT",`puntos/${encodeURIComponent(p)}`,{nombre:$("ep-n").value}),{el:"ep-m",ok:"✓ Guardado"});if(r){$("pt-msg").innerHTML="";toast("Punto renombrado")}};
+  });
+  $("t-us").innerHTML=`<tr><th>Nombre</th><th>Perfil</th><th>Acceso</th><th></th></tr>`+D.usuarios.map(u=>`<tr><td>${esc(u.nombre)}</td><td>${ROL[u.rol]}</td><td>${u.bloqueado?'<span class="pill p-bad">Bloqueado</span>':u.activo?'<span class="pill p-ok">Activo</span>':'<span class="pill p-warn">Sin clave</span>'}</td><td><div class="acts"><button class="btn sm" data-cl="${esc(u.id)}">${u.activo?(PIN_ROLES.includes(u.rol)?"Cambiar PIN":"Cambiar contraseña"):(PIN_ROLES.includes(u.rol)?"Asignar PIN":"Asignar contraseña")}</button><button class="btn sm" data-eu="${esc(u.id)}">Editar</button>${u.id==="u1"?"":`<button class="btn sm danger" data-du="${esc(u.id)}">Quitar</button>`}</div></td></tr>`).join("");
   $("t-us").querySelectorAll("[data-du]").forEach(b=>b.onclick=()=>accion(()=>api("DELETE",`usuarios/${encodeURIComponent(b.dataset.du)}`),{ok:"Usuario quitado"}));
+  $("t-us").querySelectorAll("[data-eu]").forEach(b=>b.onclick=()=>{
+    const u=D.usuarios.find(x=>x.id===b.dataset.eu);
+    const ops=Object.entries(ROL).map(([k,v])=>`<option value="${k}" ${k===u.rol?"selected":""}>${v}</option>`).join("");
+    $("us-msg").innerHTML=`<form class="inline-edit" id="f-eu"><div><label for="eu-n">Nombre</label><input id="eu-n" value="${esc(u.nombre)}" autocomplete="off"></div><div><label for="eu-r">Perfil</label><select id="eu-r" ${u.id==="u1"?"disabled":""}>${ops}</select></div><button class="primary" type="submit">Guardar</button><button class="btn" type="button" id="eu-x">Cancelar</button></form><div id="eu-m" style="margin-top:6px"></div>`;
+    $("eu-n").focus();$("eu-x").onclick=()=>$("us-msg").innerHTML="";
+    $("f-eu").onsubmit=async e=>{e.preventDefault();const body={nombre:$("eu-n").value};if(u.id!=="u1")body.rol=$("eu-r").value;
+      const r=await accion(()=>api("PUT",`usuarios/${encodeURIComponent(u.id)}`,body),{el:"eu-m",ok:r=>r.requiereClave?"✓ Guardado. Cambió el tipo de acceso: asígnale una clave nueva.":"✓ Guardado"});
+      if(r&&!r.requiereClave){$("us-msg").innerHTML="";toast("Usuario actualizado")}};
+  });
   $("t-us").querySelectorAll("[data-cl]").forEach(b=>b.onclick=()=>{
     const u=D.usuarios.find(x=>x.id===b.dataset.cl),pin=PIN_ROLES.includes(u.rol);
     $("us-msg").innerHTML=`<form class="row" id="f-cl" style="margin-top:6px"><div><label for="cl-v">${pin?"Nuevo PIN para":"Nueva contraseña para"} ${esc(u.nombre)}</label><input id="cl-v" type="password" autocomplete="new-password" ${pin?'inputmode="numeric"':""}></div><button class="primary" type="submit">Guardar</button><button class="btn" type="button" id="cl-x">Cancelar</button></form><div id="cl-msg" style="margin-top:6px"></div>`;
@@ -911,8 +963,14 @@ function renderProductos(){
   const v=$("pr-pt").value;
   $("pr-pt").innerHTML=D.puntos.length?D.puntos.map(p=>`<option ${p===v?"selected":""}>${esc(p)}</option>`).join(""):`<option value="">Primero crea un punto</option>`;
   const L=D.productos||[];
-  $("t-prod").innerHTML=`<tr><th>Punto</th><th>Producto</th><th class="num">Precio</th><th></th></tr>`+(L.length?L.map(x=>`<tr><td>${esc(x.punto)}</td><td>${esc(x.nombre)}</td><td class="num">${money(x.precio)}</td><td><button class="btn sm danger" data-dpr="${x.id}">Quitar</button></td></tr>`).join(""):emptyRow(4,"Sin productos","Opcional: con productos, el cobro se hace tocando el producto en lugar de escribir el monto."));
+  $("t-prod").innerHTML=`<tr><th>Punto</th><th>Producto</th><th class="num">Precio</th><th></th></tr>`+(L.length?L.map(x=>`<tr><td>${esc(x.punto)}</td><td>${esc(x.nombre)}</td><td class="num">${money(x.precio)}</td><td><div class="acts"><button class="btn sm" data-epr="${x.id}">Editar</button><button class="btn sm danger" data-dpr="${x.id}">Quitar</button></div></td></tr>`).join(""):emptyRow(4,"Sin productos","Opcional: con productos, el cobro se hace tocando el producto en lugar de escribir el monto."));
   $("t-prod").querySelectorAll("[data-dpr]").forEach(b=>b.onclick=()=>accion(()=>api("DELETE",`productos/${b.dataset.dpr}`),{ok:"Producto quitado"}));
+  $("t-prod").querySelectorAll("[data-epr]").forEach(b=>b.onclick=()=>{
+    const x=L.find(y=>y.id===+b.dataset.epr);
+    $("pr-msg").innerHTML=`<form class="inline-edit" id="f-epr"><div><label for="epr-n">Producto (${esc(x.punto)})</label><input id="epr-n" value="${esc(x.nombre)}" autocomplete="off"></div><div style="flex:0 1 130px"><label for="epr-p">Precio</label><input id="epr-p" type="number" min="0.01" step="0.01" value="${x.precio}"></div><button class="primary" type="submit">Guardar</button><button class="btn" type="button" id="epr-x">Cancelar</button></form><div id="epr-m" style="margin-top:6px"></div>`;
+    $("epr-n").focus();$("epr-x").onclick=()=>$("pr-msg").innerHTML="";
+    $("f-epr").onsubmit=async e=>{e.preventDefault();const r=await accion(()=>api("PUT",`productos/${x.id}`,{nombre:$("epr-n").value,precio:$("epr-p").value}),{el:"epr-m",ok:"✓ Guardado"});if(r){$("pr-msg").innerHTML="";toast("Producto actualizado")}};
+  });
   $("demo").hidden=Object.keys(D.manillas).length>0||D.movs.length>0||D.puntos.length>0;
 }
 $("f-prod").onsubmit=async e=>{e.preventDefault();

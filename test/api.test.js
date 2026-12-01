@@ -10,7 +10,7 @@ let pool, server, base;
 const cookies = {};
 before(async () => {
   pool = crearPool(process.env.DATABASE_URL);
-  await pool.query('DROP TABLE IF EXISTS sesiones, turnos, movimientos, manillas, puntos, tipos, metodos, usuarios, config CASCADE');
+  await pool.query('DROP TABLE IF EXISTS auditoria, productos, sesiones, turnos, movimientos, manillas, puntos, tipos, metodos, usuarios, config CASCADE');
   await prepararBase(pool);
   server = crearApp(pool).listen(0);
   base = `http://127.0.0.1:${server.address().port}/api/`;
@@ -204,4 +204,35 @@ test('datos de demostración solo en un sistema vacío', async () => {
   const saldo = Object.values(body.manillas).reduce((a, m) => a + m.saldo, 0);
   assert.equal(Math.round((sum('Recarga') + sum('Cobro') - saldo) * 100), 0);
   assert.equal((await api('POST', 'demo')).status, 409);
+});
+
+test('editar producto, renombrar punto, editar usuario, ficha y auditoría', async () => {
+  await api('POST', 'puntos', { nombre: 'Barra A' });
+  await api('POST', 'productos', { punto: 'Barra A', nombre: 'Jugo', precio: 10 });
+  let { body } = await api('GET', 'estado');
+  const jugo = body.productos.find((p) => p.nombre === 'Jugo');
+  assert.equal((await api('PUT', `productos/${jugo.id}`, { precio: 12.5 })).status, 200);
+  assert.equal((await api('PUT', 'puntos/Barra%20A', { nombre: 'Barra B' })).status, 200);
+  ({ body } = await api('GET', 'estado'));
+  const j2 = body.productos.find((p) => p.id === jugo.id);
+  assert.equal(j2.precio, 12.5);
+  assert.equal(j2.punto, 'Barra B'); // el producto sigue al punto renombrado
+  // editar usuario: de Contador (contraseña) a Caja (PIN) exige clave nueva
+  const r = await api('PUT', 'usuarios/u5', { rol: 'caja' });
+  assert.equal(r.body.requiereClave, true);
+  assert.equal((await api('PUT', 'usuarios/u1', { rol: 'caja' })).status, 400);
+  await api('PUT', 'usuarios/u5', { rol: 'contador', nombre: 'Contador' });
+  // ficha de manilla
+  const f = await api('GET', 'manillas/1');
+  assert.equal(f.status, 200);
+  assert.ok(Array.isArray(f.body.movs));
+  assert.equal((await api('GET', 'manillas/1', null, 'u4')).status, 403);
+  // auditoría
+  const a = await api('GET', 'auditoria');
+  assert.equal(a.status, 200);
+  const acciones = a.body.map((x) => x.accion);
+  for (const esperado of ['Editó producto', 'Renombró punto de consumo', 'Editó usuario', 'Cargó datos de demostración', 'Borró todos los datos']) {
+    assert.ok(acciones.includes(esperado), 'falta en auditoría: ' + esperado);
+  }
+  assert.equal((await api('GET', 'auditoria', null, 'u4')).status, 403);
 });

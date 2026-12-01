@@ -90,6 +90,19 @@ CREATE TABLE IF NOT EXISTS productos (
   UNIQUE (punto, nombre)
 );
 ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS detalle JSONB;
+-- Renombrar un punto actualiza sus productos
+ALTER TABLE productos DROP CONSTRAINT IF EXISTS productos_punto_fkey;
+ALTER TABLE productos ADD CONSTRAINT productos_punto_fkey FOREIGN KEY (punto) REFERENCES puntos(nombre) ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- Registro de auditoría: quién cambió qué
+CREATE TABLE IF NOT EXISTS auditoria (
+  id      BIGSERIAL PRIMARY KEY,
+  t       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  usuario TEXT NOT NULL,
+  accion  TEXT NOT NULL,
+  detalle TEXT
+);
+CREATE INDEX IF NOT EXISTS auditoria_t ON auditoria (t);
 
 CREATE TABLE IF NOT EXISTS sesiones (
   token_hash TEXT PRIMARY KEY,

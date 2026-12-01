@@ -86,6 +86,10 @@ function crearApp(pool) {
     } catch (e) { next(e); }
   };
   const h = (fn) => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
+  // Deja constancia de un cambio de configuración o de una acción sensible.
+  async function auditar(quien, accion, detalle, c = pool) {
+    await c.query('INSERT INTO auditoria (usuario, accion, detalle) VALUES ($1, $2, $3)', [quien, accion, detalle == null ? null : String(detalle).slice(0, 300)]);
+  }
 
   // ---------- lectura ----------
   app.get('/api/salud', h(async (_req, res) => {
@@ -114,6 +118,7 @@ function crearApp(pool) {
       const n = u.intentos + 1;
       if (n >= A.MAX_INTENTOS) {
         await pool.query(`UPDATE usuarios SET intentos = 0, bloqueado_hasta = now() + interval '${A.MINUTOS_BLOQUEO} minutes' WHERE id = $1`, [id]);
+        await auditar(u.nombre, 'Usuario bloqueado', `${A.MAX_INTENTOS} intentos fallidos de inicio de sesión`);
         throw new Fallo(429, `Demasiados intentos fallidos. Usuario bloqueado por ${A.MINUTOS_BLOQUEO} minutos.`);
       }
       await pool.query('UPDATE usuarios SET intentos = $2 WHERE id = $1', [id, n]);
@@ -252,21 +257,39 @@ function crearApp(pool) {
       const u = await c.query('UPDATE manillas SET saldo = saldo + $2 WHERE cod = $1 RETURNING saldo', [m.cod, monto]);
       await c.query("INSERT INTO movimientos (tipo,cod,monto,punto,op,anula,motivo) VALUES ('Anulación',$1,$2,$3,$4,$5,$6)",
         [m.cod, monto, m.punto, req.u.nombre, id, motivo]);
+      await auditar(req.u.nombre, 'Anuló un cobro', `Cobro N.º ${id} de ${aUnidades(monto)} · manilla #${m.cod} · ${m.punto} · motivo: ${motivo}`, c);
       return { cod: m.cod, devuelto: aUnidades(monto), saldo: aUnidades(u.rows[0].saldo) };
     });
     res.json(r);
   }));
 
   // ---------- configuración ----------
+  const ETIQ = { puntos: 'punto de consumo', tipos: 'tipo de cliente', metodos: 'método de recarga' };
   for (const [ruta, tabla, campo] of [['puntos', 'puntos', 'El nombre del punto'], ['tipos', 'tipos', 'El tipo'], ['metodos', 'metodos', 'El método']]) {
     app.post(`/api/${ruta}`, puede('configurar'), h(async (req, res) => {
       const nombre = texto(req.body.nombre, campo, 40);
       const r = await pool.query(`INSERT INTO ${tabla} (nombre) VALUES ($1) ON CONFLICT DO NOTHING`, [nombre]);
       if (!r.rowCount) throw new Fallo(409, 'Ya existe.');
+      await auditar(req.u.nombre, `Creó ${ETIQ[ruta]}`, nombre);
       res.status(201).json({ ok: true });
     }));
+    app.put(`/api/${ruta}/:nombre`, puede('configurar'), h(async (req, res) => {
+      const nuevo = texto(req.body.nombre, campo, 40);
+      const viejo = req.params.nombre;
+      if (nuevo === viejo) return res.json({ ok: true });
+      try {
+        const r = await pool.query(`UPDATE ${tabla} SET nombre = $2 WHERE nombre = $1`, [viejo, nuevo]);
+        if (!r.rowCount) throw new Fallo(404, 'No encontrado.');
+      } catch (e) {
+        if (e.code === '23505') throw new Fallo(409, 'Ya existe otro con ese nombre.');
+        throw e;
+      }
+      await auditar(req.u.nombre, `Renombró ${ETIQ[ruta]}`, `${viejo} → ${nuevo}`);
+      res.json({ ok: true });
+    }));
     app.delete(`/api/${ruta}/:nombre`, puede('configurar'), h(async (req, res) => {
-      await pool.query(`DELETE FROM ${tabla} WHERE nombre = $1`, [req.params.nombre]);
+      const r = await pool.query(`DELETE FROM ${tabla} WHERE nombre = $1`, [req.params.nombre]);
+      if (r.rowCount) await auditar(req.u.nombre, `Quitó ${ETIQ[ruta]}`, req.params.nombre);
       res.json({ ok: true });
     }));
   }
@@ -279,43 +302,89 @@ function crearApp(pool) {
     if (err) throw new Fallo(400, err);
     const id = 'u' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     await pool.query('INSERT INTO usuarios (id, nombre, rol, clave_hash) VALUES ($1, $2, $3, $4)', [id, nombre, rol, A.hashClave(String(req.body.clave))]);
+    await auditar(req.u.nombre, 'Creó usuario', `${nombre} · ${rol}`);
     res.status(201).json({ id });
+  }));
+  // Editar nombre o perfil de un usuario. Si pasa de PIN a contraseña (o al revés), debe recibir una clave nueva.
+  app.put('/api/usuarios/:id', puede('configurar'), h(async (req, res) => {
+    const { rows } = await pool.query('SELECT * FROM usuarios WHERE id = $1', [req.params.id]);
+    const u = rows[0];
+    if (!u) throw new Fallo(404, 'Usuario no encontrado.');
+    const nombre = req.body.nombre === undefined ? u.nombre : texto(req.body.nombre, 'El nombre', 40);
+    const rol = req.body.rol === undefined ? u.rol : req.body.rol;
+    if (!ROLES.includes(rol)) throw new Fallo(400, 'Perfil no válido.');
+    if (u.id === 'u1' && rol !== 'admin') throw new Fallo(400, 'El administrador principal no puede cambiar de perfil.');
+    const cambiaTipo = A.ROLES_PIN.includes(u.rol) !== A.ROLES_PIN.includes(rol);
+    await pool.query(`UPDATE usuarios SET nombre = $2, rol = $3${cambiaTipo ? ', clave_hash = NULL' : ''} WHERE id = $1`, [u.id, nombre, rol]);
+    if (rol !== u.rol) await pool.query('DELETE FROM sesiones WHERE usuario_id = $1', [u.id]);
+    await auditar(req.u.nombre, 'Editó usuario', `${u.nombre} · ${u.rol} → ${nombre} · ${rol}${cambiaTipo ? ' (debe recibir clave nueva)' : ''}`);
+    res.json({ ok: true, requiereClave: cambiaTipo });
   }));
   // Asignar o cambiar la contraseña / PIN de un usuario (también desbloquea).
   app.put('/api/usuarios/:id/clave', puede('configurar'), h(async (req, res) => {
-    const { rows } = await pool.query('SELECT rol FROM usuarios WHERE id = $1', [req.params.id]);
+    const { rows } = await pool.query('SELECT rol, nombre FROM usuarios WHERE id = $1', [req.params.id]);
     if (!rows[0]) throw new Fallo(404, 'Usuario no encontrado.');
     const err = A.validarClave(rows[0].rol, req.body.clave);
     if (err) throw new Fallo(400, err);
     await pool.query('UPDATE usuarios SET clave_hash = $2, intentos = 0, bloqueado_hasta = NULL WHERE id = $1', [req.params.id, A.hashClave(String(req.body.clave))]);
     // Cerrar sus otras sesiones abiertas.
     await pool.query('DELETE FROM sesiones WHERE usuario_id = $1', [req.params.id]);
+    await auditar(req.u.nombre, 'Cambió clave de usuario', rows[0].nombre);
     res.json({ ok: true });
   }));
   app.delete('/api/usuarios/:id', puede('configurar'), h(async (req, res) => {
     if (req.params.id === 'u1') throw new Fallo(400, 'El administrador principal no se puede quitar.');
-    await pool.query('DELETE FROM usuarios WHERE id = $1', [req.params.id]);
+    const r = await pool.query('DELETE FROM usuarios WHERE id = $1 RETURNING nombre, rol', [req.params.id]);
+    if (r.rows[0]) await auditar(req.u.nombre, 'Quitó usuario', `${r.rows[0].nombre} · ${r.rows[0].rol}`);
     res.json({ ok: true });
   }));
 
   app.put('/api/config', puede('configurar'), h(async (req, res) => {
     const b = req.body || {};
-    if (b.moneda !== undefined) await pool.query('UPDATE config SET moneda = $1 WHERE id = 1', [texto(b.moneda, 'La moneda', 5)]);
+    if (b.moneda !== undefined) {
+      const m = texto(b.moneda, 'La moneda', 5);
+      await pool.query('UPDATE config SET moneda = $1 WHERE id = 1', [m]);
+      await auditar(req.u.nombre, 'Cambió la moneda', m);
+    }
     if (b.pol) {
       for (const k of ['devolver', 'mantener', 'cerrar']) {
-        if (typeof b.pol[k] === 'boolean') await pool.query(`UPDATE config SET pol_${k} = $1 WHERE id = 1`, [b.pol[k]]);
+        if (typeof b.pol[k] === 'boolean') {
+          await pool.query(`UPDATE config SET pol_${k} = $1 WHERE id = 1`, [b.pol[k]]);
+          await auditar(req.u.nombre, 'Cambió la política de cierre', `${k}: ${b.pol[k] ? 'permitido' : 'no permitido'}`);
+        }
       }
     }
     res.json({ ok: true });
   }));
 
-  app.post('/api/reset', puede('configurar'), h(async (_req, res) => {
+  app.post('/api/reset', puede('configurar'), h(async (req, res) => {
     await tx(async (c) => {
       await c.query('TRUNCATE movimientos, manillas, productos, puntos, tipos, metodos, turnos RESTART IDENTITY');
       await c.query("DELETE FROM usuarios WHERE id NOT IN ('u1','u2','u3','u4','u5')");
       await c.query("UPDATE config SET moneda='Bs', pol_devolver=TRUE, pol_mantener=TRUE, pol_cerrar=TRUE WHERE id = 1");
+      await auditar(req.u.nombre, 'Borró todos los datos', 'Manillas, movimientos, puntos, productos, tipos, métodos y turnos', c);
     });
     res.json({ ok: true });
+  }));
+
+  // Registro de auditoría (más reciente primero).
+  app.get('/api/auditoria', puede('reportes'), h(async (_req, res) => {
+    const { rows } = await pool.query('SELECT id, t, usuario, accion, detalle FROM auditoria ORDER BY id DESC LIMIT 500');
+    res.json(rows.map((a) => ({ ...a, id: Number(a.id), t: new Date(a.t).getTime() })));
+  }));
+
+  // Ficha de una manilla con su historial completo.
+  app.get('/api/manillas/:cod', h(async (req, res) => {
+    const u = await usuario(req);
+    if (![...PERMISOS.manillas, ...PERMISOS.reportes].includes(u.rol)) throw new Fallo(403, 'Tu perfil no tiene permiso para esta acción.');
+    const cod = normCod(req.params.cod);
+    const m = await pool.query('SELECT cod, est, cli, tipo, saldo FROM manillas WHERE cod = $1', [cod]);
+    if (!m.rows[0]) throw new Fallo(404, 'Esa manilla no está registrada.');
+    const mv = await pool.query('SELECT id, t, tipo, monto, punto, op, met, motivo, anula, detalle FROM movimientos WHERE cod = $1 ORDER BY id DESC LIMIT 500', [cod]);
+    res.json({
+      ...m.rows[0], saldo: aUnidades(m.rows[0].saldo),
+      movs: mv.rows.map((x) => ({ ...x, id: Number(x.id), anula: x.anula ? Number(x.anula) : null, t: new Date(x.t).getTime(), monto: aUnidades(x.monto) })),
+    });
   }));
 
   // ---------- manillas ----------
@@ -483,10 +552,28 @@ function crearApp(pool) {
     if (!ok.rowCount) throw new Fallo(400, 'Ese punto de venta no existe.');
     const r = await pool.query('INSERT INTO productos (punto, nombre, precio) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [punto, nombre, precio]);
     if (!r.rowCount) throw new Fallo(409, 'Ese producto ya existe en este punto.');
+    await auditar(req.u.nombre, 'Creó producto', `${punto} · ${nombre} · ${aUnidades(precio)}`);
     res.status(201).json({ ok: true });
   }));
+  app.put('/api/productos/:id', puede('configurar'), h(async (req, res) => {
+    const id = Number(req.params.id) || 0;
+    const { rows } = await pool.query('SELECT * FROM productos WHERE id = $1', [id]);
+    const p = rows[0];
+    if (!p) throw new Fallo(404, 'Producto no encontrado.');
+    const nombre = req.body.nombre === undefined ? p.nombre : texto(req.body.nombre, 'El nombre del producto', 40);
+    const precio = req.body.precio === undefined ? Number(p.precio) : aCentavos(req.body.precio);
+    try {
+      await pool.query('UPDATE productos SET nombre = $2, precio = $3 WHERE id = $1', [id, nombre, precio]);
+    } catch (e) {
+      if (e.code === '23505') throw new Fallo(409, 'Ya existe otro producto con ese nombre en este punto.');
+      throw e;
+    }
+    await auditar(req.u.nombre, 'Editó producto', `${p.punto} · ${p.nombre} ${aUnidades(p.precio)} → ${nombre} ${aUnidades(precio)}`);
+    res.json({ ok: true });
+  }));
   app.delete('/api/productos/:id', puede('configurar'), h(async (req, res) => {
-    await pool.query('DELETE FROM productos WHERE id = $1', [Number(req.params.id) || 0]);
+    const r = await pool.query('DELETE FROM productos WHERE id = $1 RETURNING punto, nombre', [Number(req.params.id) || 0]);
+    if (r.rows[0]) await auditar(req.u.nombre, 'Quitó producto', `${r.rows[0].punto} · ${r.rows[0].nombre}`);
     res.json({ ok: true });
   }));
 
@@ -557,6 +644,7 @@ function crearApp(pool) {
         }
         await c.query('UPDATE manillas SET saldo=$2 WHERE cod=$1', [cod, saldo]);
       }
+      await auditar(req.u.nombre, 'Cargó datos de demostración', `${cods.length} manillas, ${movs} movimientos`, c);
       return { manillas: cods.length, activas: 36, movimientos: movs };
     });
     res.status(201).json(r);
