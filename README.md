@@ -11,13 +11,20 @@ Sistema cashless independiente con manillas NFC: servidor (Node.js + Express) y 
 - Revisa el permiso del perfil en cada acción (Administrador, Supervisor, Caja / Recepción, Punto de consumo, Contador).
 - Crea las tablas solo al arrancar si no existen.
 
-Pendiente (siguiente paso): inicio de sesión con contraseña o PIN. Hoy el usuario que opera se envía en la cabecera `X-Usuario`, que la pantalla toma del selector de Sesión.
+## Inicio de sesión
+
+- Administrador, Supervisor y Contador entran con **contraseña** (mínimo 8 caracteres).
+- Caja / Recepción y Punto de consumo entran con **PIN** (4 a 6 números).
+- 5 intentos fallidos bloquean al usuario 15 minutos. El Administrador lo desbloquea asignándole una clave nueva.
+- La sesión dura 12 horas y se guarda en una cookie HttpOnly. Las claves se guardan cifradas (scrypt).
+- La contraseña inicial del Administrador se define con la variable `ADMIN_PASSWORD` (solo se aplica si aún no tiene contraseña). Los demás usuarios reciben su clave desde **Configuración → Usuarios y permisos**.
 
 ## Ejecutar en local
 
 ```
 npm install
 set DATABASE_URL=postgres://usuario:clave@localhost:5432/cashless
+set ADMIN_PASSWORD=una-clave-de-8-o-mas
 npm start
 ```
 
@@ -39,7 +46,7 @@ Las pruebas borran y recrean las tablas de esa base: usa una base solo para prue
    - **Build Pack:** Nixpacks
    - **Is it a static site?:** desmarcado
    - **Port:** 3000
-   - **Environment Variables:** `DATABASE_URL` = la URL interna del PostgreSQL
+   - **Environment Variables:** `DATABASE_URL` = la URL interna del PostgreSQL, `ADMIN_PASSWORD` = contraseña inicial del Administrador, `NIXPACKS_NODE_VERSION=22`
 3. Despliega. Al arrancar, el servidor crea las tablas y los 5 usuarios base.
 4. Comprueba https://cashless.proshop.lat/api/salud → `{"ok":true}`
 
@@ -48,8 +55,11 @@ Las pruebas borran y recrean las tablas de esa base: usa una base solo para prue
 | Método | Ruta | Perfil |
 | --- | --- | --- |
 | GET | /api/salud | — |
-| GET | /api/usuarios | — |
-| GET | /api/estado | cualquier usuario |
+| GET | /api/usuarios | — (lista para la pantalla de ingreso) |
+| POST | /api/login · /api/logout | — |
+| GET | /api/yo | sesión iniciada |
+| GET | /api/estado | sesión iniciada |
+| PUT | /api/usuarios/:id/clave | Administrador |
 | POST/DELETE | /api/puntos, /api/tipos, /api/metodos | Administrador |
 | POST/DELETE | /api/usuarios | Administrador |
 | PUT | /api/config | Administrador |

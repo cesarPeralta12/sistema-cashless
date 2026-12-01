@@ -130,6 +130,16 @@ input:focus,select:focus{border-color:var(--accent)}
 .foot{margin-top:28px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;color:var(--muted);font-size:.8rem;font-family:var(--mono)}
 .toast{position:fixed;right:max(16px,env(safe-area-inset-right,0px));bottom:calc(16px + env(safe-area-inset-bottom,0px));background:var(--ink);color:#fff;padding:12px 16px;border-radius:10px;border-left:4px solid var(--signal);box-shadow:0 14px 30px -12px rgba(0,0,0,.45);font-size:.9rem;z-index:20;max-width:calc(100% - 32px)}
 .toast b{color:var(--signal)}
+.login{position:fixed;inset:0;z-index:30;background:var(--ink);display:grid;place-items:center;padding:24px max(16px,env(safe-area-inset-right,0px)) 24px max(16px,env(safe-area-inset-left,0px));overflow:auto}
+.login-card{width:100%;max-width:380px;background:var(--surface);border-radius:14px;padding:28px;box-shadow:0 30px 60px -20px rgba(0,0,0,.6)}
+.login-card .brand{margin-bottom:22px}
+.login-card h1{color:var(--fg)}
+.login-card .brand small{color:var(--muted)}
+.login-card .primary{width:100%;padding:12px}
+.hdr-r .who-n{color:#fff;font-weight:600;font-size:.92rem;line-height:1.3}
+.hdr-r .who-n small{display:block;color:var(--side-muted);font-weight:400;font-size:.78rem}
+.hdr-r .btn.sm{background:transparent;color:var(--side-fg);border-color:#2a3552;align-self:flex-start}
+.hdr-r .btn.sm:hover{color:#fff;border-color:var(--signal)}
 .confirm{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
 @media (prefers-reduced-motion:no-preference){
   .tap::before{animation:ring 1.6s ease-out infinite}
@@ -142,7 +152,7 @@ input:focus,select:focus{border-color:var(--accent)}
 <div class="band"><div class="band-in">
   <header>
     <div class="brand"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#111827" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M7 8.5a5 5 0 0 1 0 7"/><path d="M10.5 6a9 9 0 0 1 0 12"/><path d="M14 3.5a13 13 0 0 1 0 17"/></svg></div><div><h1>Sistema Cashless</h1><small>Pagos sin contacto con manillas NFC</small></div></div>
-    <div class="hdr-r"><label for="who">Sesión</label><select id="who"></select></div>
+    <div class="hdr-r"><label>Sesión</label><div class="who-n" id="who-n"></div><button class="btn sm" id="salir" type="button">Salir</button></div>
   </header>
   <nav role="tablist" id="tabs">
     <button role="tab" data-v="inicio" data-r="admin supervisor contador">Inicio</button>
@@ -289,8 +299,10 @@ input:focus,select:focus{border-color:var(--accent)}
       <form class="row" id="f-user">
         <div><label for="us-nom">Nombre</label><input id="us-nom" placeholder="Ej.: Cajero 1" autocomplete="off"></div>
         <div><label for="us-rol">Perfil</label><select id="us-rol"><option value="caja">Caja / Recepción</option><option value="punto">Punto de consumo</option><option value="supervisor">Supervisor</option><option value="contador">Contador</option><option value="admin">Administrador</option></select></div>
+        <div><label for="us-cl" id="us-cll">PIN (4 a 6 números)</label><input id="us-cl" type="password" autocomplete="new-password" inputmode="numeric"></div>
         <button class="primary" type="submit">Agregar</button>
       </form>
+      <div id="us-msg" style="margin-top:8px"></div>
       <div class="tbl" style="margin-top:12px"><table id="t-us"></table></div>
     </div>
     <div class="panel" style="grid-column:1 / -1">
@@ -325,20 +337,31 @@ input:focus,select:focus{border-color:var(--accent)}
 
 <div class="foot"><span>Datos guardados en el servidor</span><span id="foot-who"></span></div>
 </div>
+<div class="login" id="login" hidden>
+  <div class="login-card">
+    <div class="brand"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#111827" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M7 8.5a5 5 0 0 1 0 7"/><path d="M10.5 6a9 9 0 0 1 0 12"/><path d="M14 3.5a13 13 0 0 1 0 17"/></svg></div><div><h1>Sistema Cashless</h1><small>Inicia sesión para continuar</small></div></div>
+    <form class="form" id="f-login">
+      <div><label for="lg-u">Usuario</label><select id="lg-u"></select></div>
+      <div><label for="lg-c" id="lg-cl">Contraseña</label><input id="lg-c" type="password" autocomplete="current-password"></div>
+      <button class="primary" type="submit" id="lg-b">Ingresar</button>
+      <div id="lg-msg"></div>
+    </form>
+  </div>
+</div>
 <div class="toast" id="toast" hidden role="status"></div>
 
 <script>
 /* Cliente: toda la información viene del servidor (/api). El navegador solo recuerda qué usuario está operando. */
-const SKEY="cashless-sesion";
-let D={puntos:[],usuarios:[],tipos:[],metodos:[],manillas:{},movs:[],moneda:"Bs",pol:{devolver:true,mantener:true,cerrar:true},sesion:"u1"};
-try{D.sesion=localStorage.getItem(SKEY)||"u1"}catch(e){}
+let D={puntos:[],usuarios:[],tipos:[],metodos:[],manillas:{},movs:[],moneda:"Bs",pol:{devolver:true,mantener:true,cerrar:true}};
+let YO=null; // usuario con sesión iniciada
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const money=n=>esc(D.moneda)+" "+(+n).toLocaleString("es-BO",{minimumFractionDigits:0,maximumFractionDigits:2});
 const r2=n=>Math.round(n*100)/100;
 const pad=n=>String(n).padStart(6,"0");
 const norm=c=>{c=String(c).trim().replace(/^#/,"");return /^\d+$/.test(c)?pad(+c):c};
-const yo=()=>D.usuarios.find(u=>u.id===D.sesion)||D.usuarios[0]||{id:"u1",nombre:"Administrador",rol:"admin"};
+const yo=()=>YO||{id:"",nombre:"",rol:""};
+const PIN_ROLES=["caja","punto"];
 const ROL={admin:"Administrador",supervisor:"Supervisor",caja:"Caja / Recepción",punto:"Punto de consumo",contador:"Contador"};
 const fechaLocal=t=>{const d=new Date(t);return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0")};
 let tt;function toast(h){const t=$("toast");t.innerHTML=h;t.hidden=false;clearTimeout(tt);tt=setTimeout(()=>t.hidden=true,2600)}
@@ -350,9 +373,10 @@ const emptyRow=(cols,t,s)=>`<tr><td colspan="${cols}"><div class="empty"><b>${t}
 async function api(method,path,body){
   let r;
   try{
-    r=await fetch("api/"+path,{method,headers:{"Content-Type":"application/json","X-Usuario":D.sesion},body:body?JSON.stringify(body):undefined});
+    r=await fetch("api/"+path,{method,headers:{"Content-Type":"application/json"},credentials:"same-origin",body:body?JSON.stringify(body):undefined});
   }catch(e){throw new Error("Sin conexión con el servidor. Revisa tu internet e inténtalo de nuevo.")}
   let j={};try{j=await r.json()}catch(e){}
+  if(r.status===401&&path!=="login"){mostrarLogin(j.error);throw new Error(j.error||"Inicia sesión.")}
   if(!r.ok) throw new Error(j.error||"Error del servidor ("+r.status+").");
   return j;
 }
@@ -360,7 +384,6 @@ async function cargar(){
   const d=await api("GET","estado");
   Object.assign(D,d);
   D.movs.forEach(m=>m.f=fechaLocal(m.t));
-  if(!D.usuarios.some(u=>u.id===D.sesion)){D.sesion="u1";try{localStorage.setItem(SKEY,"u1")}catch(e){}}
 }
 async function refrescar(){try{await cargar()}catch(e){toast(esc(e.message))}renderSesion(false);renderAll()}
 /* Ejecuta una acción: llama al servidor, recarga datos y muestra el resultado. */
@@ -372,7 +395,7 @@ async function accion(fn,{ok,el,err}={}){
 /* sesión y pestañas */
 let vista="inicio";
 function renderSesion(){
-  $("who").innerHTML=D.usuarios.map(u=>`<option value="${u.id}" ${u.id===D.sesion?"selected":""}>${esc(u.nombre)}${u.nombre===ROL[u.rol]?"":" · "+ROL[u.rol]}</option>`).join("");
+  $("who-n").innerHTML=`${esc(yo().nombre)}<small>${ROL[yo().rol]||""}</small>`;
   const r=yo().rol;
   document.querySelectorAll("#tabs button").forEach(b=>b.hidden=!b.dataset.r.split(" ").includes(r));
   const vis=[...document.querySelectorAll("#tabs button")].filter(b=>!b.hidden);
@@ -385,7 +408,26 @@ function show(v){
   document.querySelectorAll("#tabs button").forEach(b=>b.setAttribute("aria-selected",b.dataset.v===v));
   document.querySelectorAll("section").forEach(s=>s.hidden=s.id!=="v-"+v);
 }
-$("who").onchange=e=>{D.sesion=e.target.value;try{localStorage.setItem(SKEY,D.sesion)}catch(x){}C={paso:0,punto:"",monto:""};refrescar()};
+/* ---- inicio de sesión ---- */
+let LUS=[];
+async function mostrarLogin(aviso){
+  YO=null;$("login").hidden=false;
+  try{const r=await fetch("api/usuarios");LUS=await r.json()}catch(e){LUS=[]}
+  const act=LUS.filter(u=>u.activo);
+  $("lg-u").innerHTML=act.length?act.map(u=>`<option value="${esc(u.id)}">${esc(u.nombre)}${u.nombre===ROL[u.rol]?"":" · "+ROL[u.rol]}</option>`).join(""):`<option value="">No hay usuarios con clave</option>`;
+  ajustarClave();
+  msg("lg-msg",act.length?(aviso&&aviso!=="Inicia sesión para continuar."?esc(aviso):""):"El administrador todavía no tiene contraseña. Configura ADMIN_PASSWORD en el servidor.",!act.length||!!aviso&&aviso!=="Inicia sesión para continuar.");
+  $("lg-c").value="";setTimeout(()=>$("lg-c").focus(),50);
+}
+function ajustarClave(){const u=LUS.find(x=>x.id===$("lg-u").value);const pin=u&&u.pin;
+  $("lg-cl").textContent=pin?"PIN":"Contraseña";$("lg-c").inputMode=pin?"numeric":"text";$("lg-c").autocomplete=pin?"one-time-code":"current-password"}
+$("lg-u").onchange=ajustarClave;
+$("f-login").onsubmit=async e=>{e.preventDefault();$("lg-b").disabled=true;msg("lg-msg","");
+  try{YO=await api("POST","login",{usuario:$("lg-u").value,clave:$("lg-c").value});
+    $("login").hidden=true;C={paso:0,punto:"",monto:""};vista="inicio";await cargar();renderSesion();renderAll();toast("Hola, "+esc(YO.nombre))}
+  catch(x){msg("lg-msg",esc(x.message),1);$("lg-c").value="";$("lg-c").focus()}
+  $("lg-b").disabled=false};
+$("salir").onclick=async()=>{try{await api("POST","logout")}catch(e){}mostrarLogin()};
 document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>{show(b.dataset.v);refrescar()});
 
 /* inicio */
@@ -542,15 +584,23 @@ function renderReportes(){
 function listForm(form,input,ruta,label){$(form).onsubmit=async e=>{e.preventDefault();const v=$(input).value.trim();if(!v)return;
   const r=await accion(()=>api("POST",ruta,{nombre:v}),{ok:label+" agregado"});if(r)$(input).value=""}}
 listForm("f-punto","pt-nom","puntos","Punto");listForm("f-tipo","tp-nom","tipos","Tipo");listForm("f-met","mt-nom","metodos","Método");
+function ajUsCl(){const pin=PIN_ROLES.includes($("us-rol").value);$("us-cll").textContent=pin?"PIN (4 a 6 números)":"Contraseña (mínimo 8)";$("us-cl").inputMode=pin?"numeric":"text"}
+$("us-rol").onchange=ajUsCl;
 $("f-user").onsubmit=async e=>{e.preventDefault();const n=$("us-nom").value.trim();if(!n)return;
-  const r=await accion(()=>api("POST","usuarios",{nombre:n,rol:$("us-rol").value}),{ok:"Usuario agregado"});if(r){$("us-nom").value="";renderSesion()}};
+  const r=await accion(()=>api("POST","usuarios",{nombre:n,rol:$("us-rol").value,clave:$("us-cl").value}),{el:"us-msg",ok:"✓ Usuario agregado. Ya puede iniciar sesión."});if(r){$("us-nom").value="";$("us-cl").value=""}};
 function chips(id,arr,ruta){$(id).innerHTML=D[arr].length?D[arr].map(v=>`<span class="pill p-mute">${esc(v)} <button class="btn sm" data-del="${esc(v)}" aria-label="Quitar ${esc(v)}">×</button></span>`).join(""):`<span class="sub" style="margin:0">Ninguno todavía.</span>`;
   $(id).querySelectorAll("[data-del]").forEach(b=>b.onclick=()=>accion(()=>api("DELETE",`${ruta}/${encodeURIComponent(b.dataset.del)}`)))}
 function renderConfig(){
   $("t-pt").innerHTML=`<tr><th>Punto</th><th class="num">Ventas</th><th></th></tr>`+(D.puntos.length?D.puntos.map(p=>`<tr><td>${esc(p)}</td><td class="num">${money(D.movs.filter(m=>m.tipo==="Cobro"&&m.punto===p).reduce((a,m)=>a-m.monto,0))}</td><td><button class="btn sm danger" data-dp="${esc(p)}">Quitar</button></td></tr>`).join(""):emptyRow(3,"Sin puntos de consumo","Ej.: Barra 1, Comidas, Tienda."));
   $("t-pt").querySelectorAll("[data-dp]").forEach(b=>b.onclick=()=>accion(()=>api("DELETE",`puntos/${encodeURIComponent(b.dataset.dp)}`)));
-  $("t-us").innerHTML=`<tr><th>Nombre</th><th>Perfil</th><th></th></tr>`+D.usuarios.map(u=>`<tr><td>${esc(u.nombre)}</td><td>${ROL[u.rol]}</td><td>${u.id==="u1"?"":`<button class="btn sm danger" data-du="${esc(u.id)}">Quitar</button>`}</td></tr>`).join("");
-  $("t-us").querySelectorAll("[data-du]").forEach(b=>b.onclick=async()=>{await accion(()=>api("DELETE",`usuarios/${encodeURIComponent(b.dataset.du)}`));renderSesion()});
+  $("t-us").innerHTML=`<tr><th>Nombre</th><th>Perfil</th><th>Acceso</th><th></th></tr>`+D.usuarios.map(u=>`<tr><td>${esc(u.nombre)}</td><td>${ROL[u.rol]}</td><td>${u.bloqueado?'<span class="pill p-bad">Bloqueado</span>':u.activo?'<span class="pill p-ok">Activo</span>':'<span class="pill p-warn">Sin clave</span>'}</td><td><div class="acts"><button class="btn sm" data-cl="${esc(u.id)}">${u.activo?(PIN_ROLES.includes(u.rol)?"Cambiar PIN":"Cambiar contraseña"):(PIN_ROLES.includes(u.rol)?"Asignar PIN":"Asignar contraseña")}</button>${u.id==="u1"?"":`<button class="btn sm danger" data-du="${esc(u.id)}">Quitar</button>`}</div></td></tr>`).join("");
+  $("t-us").querySelectorAll("[data-du]").forEach(b=>b.onclick=()=>accion(()=>api("DELETE",`usuarios/${encodeURIComponent(b.dataset.du)}`),{ok:"Usuario quitado"}));
+  $("t-us").querySelectorAll("[data-cl]").forEach(b=>b.onclick=()=>{
+    const u=D.usuarios.find(x=>x.id===b.dataset.cl),pin=PIN_ROLES.includes(u.rol);
+    $("us-msg").innerHTML=`<form class="row" id="f-cl" style="margin-top:6px"><div><label for="cl-v">${pin?"Nuevo PIN para":"Nueva contraseña para"} ${esc(u.nombre)}</label><input id="cl-v" type="password" autocomplete="new-password" ${pin?'inputmode="numeric"':""}></div><button class="primary" type="submit">Guardar</button><button class="btn" type="button" id="cl-x">Cancelar</button></form><div id="cl-msg" style="margin-top:6px"></div>`;
+    $("cl-v").focus();$("cl-x").onclick=()=>$("us-msg").innerHTML="";
+    $("f-cl").onsubmit=async ev=>{ev.preventDefault();const r=await accion(()=>api("PUT",`usuarios/${encodeURIComponent(u.id)}/clave`,{clave:$("cl-v").value}),{el:"cl-msg",ok:"✓ Guardado. "+(u.id===YO.id?"Vuelve a iniciar sesión.":"Ya puede iniciar sesión.")});if(r&&u.id===YO.id)mostrarLogin()};
+  });
   chips("l-tipos","tipos","tipos");chips("l-mets","metodos","metodos");
   if(document.activeElement!==$("cf-mon")) $("cf-mon").value=D.moneda;
   $("cf-pol").innerHTML=[["devolver","Devolver saldo"],["mantener","Mantener saldo"],["cerrar","Cerrar manilla"]].map(([k,l])=>`<label style="display:flex;gap:6px;align-items:center;margin:0 12px 0 0;color:var(--fg);font-size:.9rem"><input type="checkbox" id="pol-${k}" style="width:auto" ${D.pol[k]?"checked":""}>${l}</label>`).join("");
@@ -579,11 +629,13 @@ function renderAll(){renderPerm();renderInicio();renderManillas();renderRecargas
 
 /* arranque */
 (async()=>{
+  ajUsCl();
+  try{YO=await api("GET","yo")}catch(e){return}
   try{await cargar()}catch(e){
     document.querySelector(".wrap").insertAdjacentHTML("afterbegin",`<div class="msg err" style="margin-bottom:16px">${esc(e.message)}</div>`);
   }
   renderSesion();renderAll();
   // Mantener los datos al día cuando otros usuarios operan (cada 10 s, solo si la pestaña está visible).
-  setInterval(()=>{if(!document.hidden&&C.paso!==1&&!document.activeElement?.matches?.("input,select"))refrescar()},10000);
+  setInterval(()=>{if(YO&&!document.hidden&&C.paso!==1&&!document.activeElement?.matches?.("input,select"))refrescar()},10000);
 })();
 </script>

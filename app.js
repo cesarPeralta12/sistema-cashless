@@ -3,6 +3,7 @@
 // corre en una transacción y valida estado y saldo en la base de datos.
 const express = require('express');
 const path = require('path');
+const A = require('./auth');
 
 // Qué perfil puede hacer cada acción (la misma tabla que se ve en Configuración).
 const PERMISOS = {
@@ -43,6 +44,7 @@ function texto(x, campo, max = 80) {
 
 function crearApp(pool) {
   const app = express();
+  app.set('trust proxy', 1); // detrás del proxy de Coolify: detectar HTTPS para la cookie segura
   app.use(express.json({ limit: '100kb' }));
 
   // Transacción con reintento simple.
@@ -61,13 +63,14 @@ function crearApp(pool) {
     }
   }
 
-  // Usuario que opera. Por ahora se identifica con la cabecera X-Usuario
-  // (el inicio de sesión con contraseña es el siguiente paso).
+  // Usuario que opera: sale de la sesión iniciada (cookie HttpOnly).
   async function usuario(req) {
-    const id = req.get('X-Usuario');
-    if (!id) throw new Fallo(401, 'Falta el usuario que opera.');
-    const { rows } = await pool.query('SELECT id, nombre, rol FROM usuarios WHERE id = $1', [id]);
-    if (!rows[0]) throw new Fallo(401, 'Usuario no encontrado.');
+    const t = A.leerCookie(req, A.COOKIE);
+    if (!t) throw new Fallo(401, 'Inicia sesión para continuar.');
+    const { rows } = await pool.query(
+      'SELECT u.id, u.nombre, u.rol FROM sesiones s JOIN usuarios u ON u.id = s.usuario_id WHERE s.token_hash = $1 AND s.expira > now()',
+      [A.hashToken(t)]);
+    if (!rows[0]) throw new Fallo(401, 'Tu sesión expiró. Vuelve a iniciar sesión.');
     return rows[0];
   }
   const puede = (accion) => async (req, _res, next) => {
@@ -86,16 +89,54 @@ function crearApp(pool) {
     res.json({ ok: true });
   }));
 
+  // Lista para la pantalla de ingreso: nombre, perfil y si entra con PIN.
   app.get('/api/usuarios', h(async (_req, res) => {
-    const { rows } = await pool.query('SELECT id, nombre, rol FROM usuarios ORDER BY creado, id');
-    res.json(rows);
+    const { rows } = await pool.query('SELECT id, nombre, rol, (clave_hash IS NOT NULL) AS activo FROM usuarios ORDER BY creado, id');
+    res.json(rows.map((u) => ({ ...u, pin: A.ROLES_PIN.includes(u.rol) })));
   }));
+
+  // ---------- sesión ----------
+  app.post('/api/login', h(async (req, res) => {
+    const id = String(req.body.usuario ?? ''), clave = String(req.body.clave ?? '');
+    const { rows } = await pool.query('SELECT * FROM usuarios WHERE id = $1', [id]);
+    const u = rows[0];
+    const malo = new Fallo(401, 'Usuario o clave incorrectos.');
+    if (!u || !u.clave_hash) throw malo;
+    if (u.bloqueado_hasta && new Date(u.bloqueado_hasta) > new Date()) {
+      const min = Math.ceil((new Date(u.bloqueado_hasta) - new Date()) / 60000);
+      throw new Fallo(429, `Demasiados intentos fallidos. Prueba de nuevo en ${min} minuto${min === 1 ? '' : 's'}.`);
+    }
+    if (!A.verificarClave(clave, u.clave_hash)) {
+      const n = u.intentos + 1;
+      if (n >= A.MAX_INTENTOS) {
+        await pool.query(`UPDATE usuarios SET intentos = 0, bloqueado_hasta = now() + interval '${A.MINUTOS_BLOQUEO} minutes' WHERE id = $1`, [id]);
+        throw new Fallo(429, `Demasiados intentos fallidos. Usuario bloqueado por ${A.MINUTOS_BLOQUEO} minutos.`);
+      }
+      await pool.query('UPDATE usuarios SET intentos = $2 WHERE id = $1', [id, n]);
+      throw malo;
+    }
+    await pool.query('UPDATE usuarios SET intentos = 0, bloqueado_hasta = NULL WHERE id = $1', [id]);
+    await pool.query('DELETE FROM sesiones WHERE expira < now()');
+    const token = A.nuevoToken();
+    await pool.query(`INSERT INTO sesiones (token_hash, usuario_id, expira) VALUES ($1, $2, now() + interval '${A.HORAS_SESION} hours')`, [A.hashToken(token), id]);
+    A.ponerCookie(req, res, token, A.HORAS_SESION * 3600);
+    res.json({ id: u.id, nombre: u.nombre, rol: u.rol });
+  }));
+
+  app.post('/api/logout', h(async (req, res) => {
+    const t = A.leerCookie(req, A.COOKIE);
+    if (t) await pool.query('DELETE FROM sesiones WHERE token_hash = $1', [A.hashToken(t)]);
+    A.ponerCookie(req, res, '', 0);
+    res.json({ ok: true });
+  }));
+
+  app.get('/api/yo', h(async (req, res) => res.json(await usuario(req))));
 
   app.get('/api/estado', h(async (req, res) => {
     await usuario(req);
     const [cfg, us, pt, tp, mt, ma, mv] = await Promise.all([
       pool.query('SELECT * FROM config WHERE id = 1'),
-      pool.query('SELECT id, nombre, rol FROM usuarios ORDER BY creado, id'),
+      pool.query('SELECT id, nombre, rol, (clave_hash IS NOT NULL) AS activo, (bloqueado_hasta > now()) AS bloqueado FROM usuarios ORDER BY creado, id'),
       pool.query('SELECT nombre FROM puntos ORDER BY creado'),
       pool.query('SELECT nombre FROM tipos ORDER BY creado'),
       pool.query('SELECT nombre FROM metodos ORDER BY creado'),
@@ -133,10 +174,24 @@ function crearApp(pool) {
 
   app.post('/api/usuarios', puede('configurar'), h(async (req, res) => {
     const nombre = texto(req.body.nombre, 'El nombre', 40);
-    if (!ROLES.includes(req.body.rol)) throw new Fallo(400, 'Perfil no válido.');
+    const rol = req.body.rol;
+    if (!ROLES.includes(rol)) throw new Fallo(400, 'Perfil no válido.');
+    const err = A.validarClave(rol, req.body.clave);
+    if (err) throw new Fallo(400, err);
     const id = 'u' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-    await pool.query('INSERT INTO usuarios (id, nombre, rol) VALUES ($1, $2, $3)', [id, nombre, req.body.rol]);
+    await pool.query('INSERT INTO usuarios (id, nombre, rol, clave_hash) VALUES ($1, $2, $3, $4)', [id, nombre, rol, A.hashClave(String(req.body.clave))]);
     res.status(201).json({ id });
+  }));
+  // Asignar o cambiar la contraseña / PIN de un usuario (también desbloquea).
+  app.put('/api/usuarios/:id/clave', puede('configurar'), h(async (req, res) => {
+    const { rows } = await pool.query('SELECT rol FROM usuarios WHERE id = $1', [req.params.id]);
+    if (!rows[0]) throw new Fallo(404, 'Usuario no encontrado.');
+    const err = A.validarClave(rows[0].rol, req.body.clave);
+    if (err) throw new Fallo(400, err);
+    await pool.query('UPDATE usuarios SET clave_hash = $2, intentos = 0, bloqueado_hasta = NULL WHERE id = $1', [req.params.id, A.hashClave(String(req.body.clave))]);
+    // Cerrar sus otras sesiones abiertas.
+    await pool.query('DELETE FROM sesiones WHERE usuario_id = $1', [req.params.id]);
+    res.json({ ok: true });
   }));
   app.delete('/api/usuarios/:id', puede('configurar'), h(async (req, res) => {
     if (req.params.id === 'u1') throw new Fallo(400, 'El administrador principal no se puede quitar.');

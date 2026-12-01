@@ -16,6 +16,22 @@ const PORT = Number(process.env.PORT) || 3000;
       await new Promise((r) => setTimeout(r, 3000));
     }
   }
+  // Contraseña inicial del administrador (variable ADMIN_PASSWORD en Coolify).
+  // Solo se aplica si el administrador todavía no tiene contraseña.
+  const { hashClave, validarClave } = require('./auth');
+  const ap = process.env.ADMIN_PASSWORD;
+  if (ap) {
+    const err = validarClave('admin', ap);
+    if (err) console.log('ADMIN_PASSWORD no válida: ' + err);
+    else {
+      const r = await pool.query('UPDATE usuarios SET clave_hash = $1 WHERE id = $2 AND clave_hash IS NULL', [hashClave(ap), 'u1']);
+      if (r.rowCount) console.log('Contraseña inicial del administrador configurada.');
+    }
+  } else {
+    const { rows } = await pool.query("SELECT 1 FROM usuarios WHERE id = 'u1' AND clave_hash IS NULL");
+    if (rows[0]) console.log('Aviso: el administrador no tiene contraseña. Define la variable ADMIN_PASSWORD y reinicia.');
+  }
+
   crearApp(pool).listen(PORT, () => console.log(`Sistema cashless escuchando en el puerto ${PORT}`));
 })().catch((e) => {
   console.error('No se pudo iniciar:', e.message);

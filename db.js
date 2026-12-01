@@ -56,6 +56,16 @@ CREATE TABLE IF NOT EXISTS movimientos (
   idem   TEXT UNIQUE
 );
 CREATE INDEX IF NOT EXISTS movimientos_t ON movimientos (t);
+
+-- Inicio de sesión
+ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS clave_hash TEXT;
+ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS intentos INT NOT NULL DEFAULT 0;
+ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS bloqueado_hasta TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS sesiones (
+  token_hash TEXT PRIMARY KEY,
+  usuario_id TEXT NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+  expira     TIMESTAMPTZ NOT NULL
+);
 `;
 
 async function prepararBase(pool) {
