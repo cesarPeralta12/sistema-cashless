@@ -135,6 +135,59 @@ input:focus,select:focus{border-color:var(--accent)}
 .pw .ver{position:absolute;right:4px;top:50%;transform:translateY(-50%);width:38px;height:34px;border:0;border-radius:6px;background:transparent;color:var(--muted);cursor:pointer;display:grid;place-items:center}
 .pw .ver:hover{color:var(--accent);background:var(--surface2)}
 .pw .ver svg{width:20px;height:20px}
+/* --- pulido visual --- */
+nav button::before{display:none}
+nav button{gap:12px;padding:10px 12px;position:relative;transition:background .15s,color .15s}
+nav button .ic{width:19px;height:19px;flex:0 0 19px;opacity:.75}
+nav button[aria-selected="true"] .ic{opacity:1;color:var(--signal)}
+nav button[aria-selected="true"]::after{content:"";position:absolute;left:-16px;top:8px;bottom:8px;width:3px;border-radius:0 3px 3px 0;background:var(--signal)}
+@media (max-width:899px){nav button[aria-selected="true"]::after{display:none}}
+.hdr-r{background:var(--ink2);border:1px solid #243049;border-radius:12px;padding:12px;gap:10px}
+.hdr-r>label{display:none}
+.who{display:flex;align-items:center;gap:10px}
+.avatar{width:36px;height:36px;border-radius:50%;flex:0 0 36px;display:grid;place-items:center;font-weight:700;font-size:.85rem;color:#111827;background:linear-gradient(135deg,var(--signal),#ffd27a)}
+.hdr-r .btn.sm{width:100%;text-align:center;align-self:stretch}
+
+.top-head{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:12px;margin-bottom:22px}
+.top-head .sub{margin:0}
+.hoy{font-family:var(--mono);font-size:.8rem;color:var(--muted);background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:6px 12px;white-space:nowrap}
+h2{font-size:1.75rem}
+
+.kpis{gap:14px;background:transparent;border:0;border-radius:0;overflow:visible}
+.kpi{margin:0;border:1px solid var(--line);border-radius:14px;background:var(--surface);position:relative;overflow:hidden;transition:transform .15s,border-color .15s}
+.kpi:hover{border-color:color-mix(in srgb,var(--accent) 40%,var(--line));transform:translateY(-1px)}
+.kpi::before{content:"";position:absolute;left:0;top:0;right:0;height:3px;background:var(--kc,var(--accent));opacity:.9}
+.kpi span{display:flex;align-items:center;gap:8px}
+.kpi span i{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;background:color-mix(in srgb,var(--kc,var(--accent)) 14%,transparent);color:var(--kc,var(--accent));font-style:normal}
+.kpi span i svg{width:15px;height:15px}
+.kpi b{font-size:1.7rem;margin-top:10px}
+
+.steps{gap:14px;background:transparent;border:0;overflow:visible}
+.step{margin:0;border:1px solid var(--line);border-radius:14px;background:var(--surface)}
+.step.done{border-color:color-mix(in srgb,var(--ok) 35%,var(--line))}
+.prog{display:flex;align-items:center;gap:12px;margin:-6px 0 14px;font-size:.85rem;color:var(--muted)}
+.prog .bar2{flex:1;height:6px;border-radius:99px;background:var(--line);overflow:hidden;max-width:320px}
+.prog .bar2 i{display:block;height:100%;background:linear-gradient(90deg,var(--accent),var(--signal));border-radius:99px;transition:width .4s}
+
+.panel{border-radius:14px;padding:22px 24px}
+.panel h3{display:flex;align-items:center;gap:8px}
+.panel h3::before{content:"";width:8px;height:8px;border-radius:2px;background:var(--signal)}
+.bar i{height:10px;border-radius:99px;background:linear-gradient(90deg,var(--accent),color-mix(in srgb,var(--accent) 55%,var(--signal)))}
+.empty{padding:34px 12px}
+.empty::before{content:"";display:block;width:44px;height:44px;margin:0 auto 12px;border-radius:12px;background:var(--surface2) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%237c879f' stroke-width='1.8' stroke-linecap='round'%3E%3Cpath d='M4 20V10M10 20V4M16 20v-7M22 20H2'/%3E%3C/svg%3E") center/22px no-repeat;border:1px solid var(--line)}
+td .empty::before{display:none}
+table tr:not(:first-child):hover td{background:var(--surface2)}
+.primary{box-shadow:0 6px 16px -8px color-mix(in srgb,var(--accent) 70%,transparent)}
+.foot{border-top:1px solid var(--line);padding-top:16px}
+.toast{border-radius:12px;padding:13px 18px}
+@media (prefers-reduced-motion:reduce){.kpi:hover{transform:none}}
+.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media (min-width:620px){.kpis{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (min-width:1250px){#kpis{grid-template-columns:repeat(6,minmax(0,1fr))}}
+#r-kpis{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+.kpi b{font-size:clamp(1.2rem,1.5vw,1.6rem);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi span{line-height:1.25}
+
 .login{position:fixed;inset:0;z-index:30;background:var(--ink);display:grid;place-items:center;padding:24px max(16px,env(safe-area-inset-right,0px)) 24px max(16px,env(safe-area-inset-left,0px));overflow:auto}
 .login-card{width:100%;max-width:380px;background:var(--surface);border-radius:14px;padding:28px;box-shadow:0 30px 60px -20px rgba(0,0,0,.6)}
 .login-card .brand{margin-bottom:22px}
@@ -160,21 +213,21 @@ input:focus,select:focus{border-color:var(--accent)}
     <div class="hdr-r"><label>Sesión</label><div class="who-n" id="who-n"></div><button class="btn sm" id="salir" type="button">Salir</button></div>
   </header>
   <nav role="tablist" id="tabs">
-    <button role="tab" data-v="inicio" data-r="admin supervisor contador">Inicio</button>
-    <button role="tab" data-v="manillas" data-r="admin caja supervisor">Manillas</button>
-    <button role="tab" data-v="recargas" data-r="admin caja">Recargas</button>
-    <button role="tab" data-v="cobro" data-r="admin punto">Cobro</button>
-    <button role="tab" data-v="cierre" data-r="admin caja supervisor">Cierre</button>
-    <button role="tab" data-v="reportes" data-r="admin supervisor contador">Reportes</button>
-    <button role="tab" data-v="config" data-r="admin">Configuración</button>
+    <button role="tab" data-v="inicio" data-r="admin supervisor contador"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5"/><path d="M5 10v10h14V10"/><path d="M10 20v-6h4v6"/></svg><span>Inicio</span></button>
+    <button role="tab" data-v="manillas" data-r="admin caja supervisor"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7" width="18" height="10" rx="5"/><path d="M8 12h.01M12 12h4"/></svg><span>Manillas</span></button>
+    <button role="tab" data-v="recargas" data-r="admin caja"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/><circle cx="12" cy="12" r="9"/></svg><span>Recargas</span></button>
+    <button role="tab" data-v="cobro" data-r="admin punto"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10 18.5h4"/><path d="M9.5 8.5a3.5 3.5 0 0 1 5 0M8 6.5a6 6 0 0 1 8 0"/></svg><span>Cobro</span></button>
+    <button role="tab" data-v="cierre" data-r="admin caja supervisor"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16v12H4z"/><path d="M9 7V5h6v2"/><path d="m9 13 2 2 4-4"/></svg><span>Cierre</span></button>
+    <button role="tab" data-v="reportes" data-r="admin supervisor contador"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg><span>Reportes</span></button>
+    <button role="tab" data-v="config" data-r="admin"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span>Configuración</span></button>
   </nav>
 </div></div>
 
 <div class="wrap">
 
 <section id="v-inicio">
-  <h2>Inicio</h2>
-  <p class="sub">Resumen de la operación. El sistema empieza vacío: sigue los pasos para dejarlo listo.</p>
+  <div class="top-head"><div><h2 id="saludo">Inicio</h2><p class="sub">Resumen de la operación de hoy.</p></div><span class="hoy" id="hoy"></span></div>
+  <div class="prog" id="prog"></div>
   <div class="steps" id="steps"></div>
   <div class="kpis" id="kpis"></div>
   <div class="grid2">
@@ -407,7 +460,8 @@ async function accion(fn,{ok,el,err}={}){
 /* sesión y pestañas */
 let vista="inicio";
 function renderSesion(){
-  $("who-n").innerHTML=`${esc(yo().nombre)}<small>${ROL[yo().rol]||""}</small>`;
+  const ini=(yo().nombre||"?").split(/\s+/).map(w=>w[0]).join("").slice(0,2).toUpperCase();
+  $("who-n").innerHTML=`<div class="who"><span class="avatar">${esc(ini)}</span><div>${esc(yo().nombre)}<small>${ROL[yo().rol]||""}</small></div></div>`;
   const r=yo().rol;
   document.querySelectorAll("#tabs button").forEach(b=>b.hidden=!b.dataset.r.split(" ").includes(r));
   const vis=[...document.querySelectorAll("#tabs button")].filter(b=>!b.hidden);
@@ -466,9 +520,16 @@ function renderInicio(){
     ["Activa y recarga","Asigna una manilla y carga saldo.",D.movs.some(m=>m.tipo==="Recarga"),"manillas"]];
   $("steps").innerHTML=pasos.map(([t,s,ok,v],i)=>`<div class="step ${ok?"done":""}"><span class="n">${ok?"✓":i+1}</span><div><strong>${t}</strong><p>${s}</p>${ok?"":`<button class="btn sm" data-go="${v}">Ir</button>`}</div></div>`).join("");
   $("steps").hidden=pasos.every(p=>p[2])||yo().rol!=="admin";
+  const hechos=pasos.filter(p=>p[2]).length;
+  $("prog").hidden=$("steps").hidden;
+  $("prog").innerHTML=`<span>Configuración inicial</span><span class="bar2"><i style="width:${hechos/4*100}%"></i></span><strong>${hechos} de 4</strong>`;
+  const h=new Date().getHours();
+  $("saludo").textContent=(h<12?"Buenos días":h<19?"Buenas tardes":"Buenas noches")+", "+(yo().nombre||"").split(" ")[0];
+  $("hoy").textContent=new Date().toLocaleDateString("es-BO",{weekday:"long",day:"numeric",month:"long"});
   $("steps").querySelectorAll("[data-go]").forEach(b=>b.onclick=()=>show(b.dataset.go));
   const k=[["Manillas registradas",M.length.toLocaleString("es-BO")],["Manillas activas",M.filter(m=>m.est==="Activa").length.toLocaleString("es-BO")],["Recargas",money(rec)],["Consumos",money(cob)],["Saldo en manillas",money(saldo)],["Transacciones",D.movs.length.toLocaleString("es-BO")]];
-  $("kpis").innerHTML=k.map(([a,b])=>`<div class="kpi"><span>${a}</span><b>${b}</b></div>`).join("");
+  const KI=[["#2457d6",'<rect x="3" y="7" width="18" height="10" rx="5"/>'],["#14804a",'<path d="m5 12 4 4 10-10"/>'],["#f5a524",'<path d="M12 5v14M5 12h14"/>'],["#c8352b",'<path d="M5 12h14"/>'],["#7c5cff",'<path d="M3 7h18v12H3zM16 13h.01"/>'],["#0e9fb5",'<path d="M4 20V10M10 20V4M16 20v-7"/>']];
+  $("kpis").innerHTML=k.map(([a,b],i)=>`<div class="kpi" style="--kc:${KI[i][0]}"><span><i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${KI[i][1]}</svg></i>${a}</span><b>${b}</b></div>`).join("");
   const ventas={};D.movs.filter(m=>m.tipo==="Cobro"||m.tipo==="Anulación").forEach(m=>ventas[m.punto]=(ventas[m.punto]||0)-m.monto);
   const e=Object.entries(ventas).sort((a,b)=>b[1]-a[1]),mx=Math.max(1,...e.map(x=>x[1]));
   $("bars").innerHTML=e.length?e.map(([p,v])=>`<div class="bar"><span>${esc(p)}</span><i style="width:${v/mx*100}%"></i><em>${money(v)}</em></div>`).join(""):`<div class="empty"><b>Sin ventas todavía</b>Aparecerán aquí cuando se cobre en un punto.</div>`;
