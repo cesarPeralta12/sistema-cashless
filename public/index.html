@@ -130,6 +130,11 @@ input:focus,select:focus{border-color:var(--accent)}
 .foot{margin-top:28px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;color:var(--muted);font-size:.8rem;font-family:var(--mono)}
 .toast{position:fixed;right:max(16px,env(safe-area-inset-right,0px));bottom:calc(16px + env(safe-area-inset-bottom,0px));background:var(--ink);color:#fff;padding:12px 16px;border-radius:10px;border-left:4px solid var(--signal);box-shadow:0 14px 30px -12px rgba(0,0,0,.45);font-size:.9rem;z-index:20;max-width:calc(100% - 32px)}
 .toast b{color:var(--signal)}
+.pw{position:relative}
+.pw input{padding-right:46px}
+.pw .ver{position:absolute;right:4px;top:50%;transform:translateY(-50%);width:38px;height:34px;border:0;border-radius:6px;background:transparent;color:var(--muted);cursor:pointer;display:grid;place-items:center}
+.pw .ver:hover{color:var(--accent);background:var(--surface2)}
+.pw .ver svg{width:20px;height:20px}
 .login{position:fixed;inset:0;z-index:30;background:var(--ink);display:grid;place-items:center;padding:24px max(16px,env(safe-area-inset-right,0px)) 24px max(16px,env(safe-area-inset-left,0px));overflow:auto}
 .login-card{width:100%;max-width:380px;background:var(--surface);border-radius:14px;padding:28px;box-shadow:0 30px 60px -20px rgba(0,0,0,.6)}
 .login-card .brand{margin-bottom:22px}
@@ -342,7 +347,7 @@ input:focus,select:focus{border-color:var(--accent)}
     <div class="brand"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#111827" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M7 8.5a5 5 0 0 1 0 7"/><path d="M10.5 6a9 9 0 0 1 0 12"/><path d="M14 3.5a13 13 0 0 1 0 17"/></svg></div><div><h1>Sistema Cashless</h1><small>Inicia sesión para continuar</small></div></div>
     <form class="form" id="f-login">
       <div><label for="lg-u">Usuario</label><select id="lg-u"></select></div>
-      <div><label for="lg-c" id="lg-cl">Contraseña</label><input id="lg-c" type="password" autocomplete="current-password"></div>
+      <div><label for="lg-c" id="lg-cl">Contraseña</label><div class="pw"><input id="lg-c" type="password" autocomplete="current-password"><button type="button" class="ver" id="lg-ver" aria-label="Mostrar contraseña" aria-pressed="false"></button></div></div>
       <button class="primary" type="submit" id="lg-b">Ingresar</button>
       <div id="lg-msg"></div>
     </form>
@@ -417,11 +422,16 @@ async function mostrarLogin(aviso){
   $("lg-u").innerHTML=act.length?act.map(u=>`<option value="${esc(u.id)}">${esc(u.nombre)}${u.nombre===ROL[u.rol]?"":" · "+ROL[u.rol]}</option>`).join(""):`<option value="">No hay usuarios con clave</option>`;
   ajustarClave();
   msg("lg-msg",act.length?(aviso&&aviso!=="Inicia sesión para continuar."?esc(aviso):""):"El administrador todavía no tiene contraseña. Configura ADMIN_PASSWORD en el servidor.",!act.length||!!aviso&&aviso!=="Inicia sesión para continuar.");
-  $("lg-c").value="";setTimeout(()=>$("lg-c").focus(),50);
+  $("lg-c").value="";$("lg-c").type="password";ponerOjo($("lg-ver"),$("lg-c"));setTimeout(()=>$("lg-c").focus(),50);
 }
 function ajustarClave(){const u=LUS.find(x=>x.id===$("lg-u").value);const pin=u&&u.pin;
   $("lg-cl").textContent=pin?"PIN":"Contraseña";$("lg-c").inputMode=pin?"numeric":"text";$("lg-c").autocomplete=pin?"one-time-code":"current-password"}
 $("lg-u").onchange=ajustarClave;
+const OJO='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>';
+const OJO_NO='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 5.1A10.7 10.7 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.2 4.1M6.6 6.6C3.8 8.4 2 12 2 12s3.5 7 10 7a9.9 9.9 0 0 0 5.4-1.6"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>';
+function ponerOjo(btn,input){const vis=input.type==="text";btn.innerHTML=vis?OJO_NO:OJO;btn.setAttribute("aria-pressed",vis);btn.setAttribute("aria-label",vis?"Ocultar contraseña":"Mostrar contraseña")}
+$("lg-ver").onclick=()=>{const i=$("lg-c");i.type=i.type==="password"?"text":"password";ponerOjo($("lg-ver"),i);i.focus()};
+ponerOjo($("lg-ver"),$("lg-c"));
 $("f-login").onsubmit=async e=>{e.preventDefault();$("lg-b").disabled=true;msg("lg-msg","");
   try{YO=await api("POST","login",{usuario:$("lg-u").value,clave:$("lg-c").value});
     $("login").hidden=true;C={paso:0,punto:"",monto:""};vista="inicio";await cargar();renderSesion();renderAll();toast("Hola, "+esc(YO.nombre))}
