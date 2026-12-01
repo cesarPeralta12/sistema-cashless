@@ -771,7 +771,9 @@ function pararQR(){clearInterval(QR.timer);QR.timer=null;if(QR.stream){QR.stream
 
 /* instalar como app */
 let INST=null;
-window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();INST=e;$("instalar").style.display="block"});
+// Solo se ofrece instalar en celulares y tablets (en computadora no aporta nada).
+const ES_MOVIL=/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)||(matchMedia("(pointer:coarse)").matches&&!matchMedia("(pointer:fine)").matches);
+window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();if(!ES_MOVIL)return;INST=e;$("instalar").style.display="block"});
 $("instalar").onclick=async()=>{if(!INST)return;INST.prompt();await INST.userChoice;INST=null;$("instalar").style.display="none"};
 if("serviceWorker" in navigator&&location.protocol!=="file:")navigator.serviceWorker.register("sw.js").catch(()=>{});
 
