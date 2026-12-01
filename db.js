@@ -61,6 +61,25 @@ CREATE INDEX IF NOT EXISTS movimientos_t ON movimientos (t);
 ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS clave_hash TEXT;
 ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS intentos INT NOT NULL DEFAULT 0;
 ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS bloqueado_hasta TIMESTAMPTZ;
+-- Anulaciones y turnos de caja
+ALTER TABLE movimientos DROP CONSTRAINT IF EXISTS movimientos_tipo_check;
+ALTER TABLE movimientos ADD CONSTRAINT movimientos_tipo_check CHECK (tipo IN ('Recarga','Cobro','Devolución','Traspaso','Anulación'));
+ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS anula BIGINT REFERENCES movimientos(id);
+ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS motivo TEXT;
+ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS turno_id BIGINT;
+CREATE UNIQUE INDEX IF NOT EXISTS movimientos_anula_unico ON movimientos (anula) WHERE anula IS NOT NULL;
+CREATE TABLE IF NOT EXISTS turnos (
+  id         BIGSERIAL PRIMARY KEY,
+  usuario_id TEXT NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+  usuario    TEXT NOT NULL,
+  abierto    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  cerrado    TIMESTAMPTZ,
+  inicial    BIGINT NOT NULL DEFAULT 0 CHECK (inicial >= 0),
+  esperado   BIGINT,
+  declarado  BIGINT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS turnos_uno_abierto ON turnos (usuario_id) WHERE cerrado IS NULL;
+
 CREATE TABLE IF NOT EXISTS sesiones (
   token_hash TEXT PRIMARY KEY,
   usuario_id TEXT NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,

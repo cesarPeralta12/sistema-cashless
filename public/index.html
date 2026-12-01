@@ -224,6 +224,7 @@ input:focus,select:focus{border-color:var(--accent)}
 <section id="v-recargas" hidden>
   <h2>Recargas</h2>
   <p class="sub">Carga saldo a una manilla activa. Cada recarga queda registrada con método, operador y hora.</p>
+  <div class="panel" id="turno-box" style="margin-bottom:18px"></div>
   <div class="grid2">
     <div class="panel">
       <form class="form" id="f-rec">
@@ -283,10 +284,16 @@ input:focus,select:focus{border-color:var(--accent)}
       <div><label for="r-fecha">Fecha</label><input id="r-fecha" type="date"></div>
       <div><label for="r-punto">Punto</label><select id="r-punto"></select></div>
       <div><label for="r-op">Operador</label><select id="r-op"></select></div>
-      <div><label for="r-tipo">Tipo</label><select id="r-tipo"><option value="">Todos</option><option>Recarga</option><option>Cobro</option><option>Devolución</option><option>Traspaso</option></select></div>
+      <div><label for="r-tipo">Tipo</label><select id="r-tipo"><option value="">Todos</option><option>Recarga</option><option>Cobro</option><option>Devolución</option><option>Traspaso</option><option>Anulación</option></select></div>
+      <button class="btn" type="button" id="r-csv">Exportar a Excel</button>
     </div>
     <div class="kpis" id="r-kpis"></div>
+    <div id="anu-box"></div>
     <div class="tbl"><table id="t-movs"></table></div>
+  </div>
+  <div class="panel" style="margin-top:18px">
+    <h3>Cierres de turno de caja</h3>
+    <div class="tbl"><table id="t-turnos"></table></div>
   </div>
 </section>
 
@@ -444,7 +451,8 @@ document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>{show(b.datas
 function totales(){
   const M=Object.values(D.manillas);
   const rec=D.movs.filter(m=>m.tipo==="Recarga").reduce((a,m)=>a+m.monto,0);
-  const cob=D.movs.filter(m=>m.tipo==="Cobro").reduce((a,m)=>a-m.monto,0);
+  const anu=D.movs.filter(m=>m.tipo==="Anulación").reduce((a,m)=>a+m.monto,0);
+  const cob=D.movs.filter(m=>m.tipo==="Cobro").reduce((a,m)=>a-m.monto,0)-anu;
   const dev=D.movs.filter(m=>m.tipo==="Devolución").reduce((a,m)=>a-m.monto,0);
   const saldo=M.reduce((a,m)=>a+m.saldo,0);
   return {M,rec:r2(rec),cob:r2(cob),dev:r2(dev),saldo:r2(saldo)};
@@ -461,11 +469,11 @@ function renderInicio(){
   $("steps").querySelectorAll("[data-go]").forEach(b=>b.onclick=()=>show(b.dataset.go));
   const k=[["Manillas registradas",M.length.toLocaleString("es-BO")],["Manillas activas",M.filter(m=>m.est==="Activa").length.toLocaleString("es-BO")],["Recargas",money(rec)],["Consumos",money(cob)],["Saldo en manillas",money(saldo)],["Transacciones",D.movs.length.toLocaleString("es-BO")]];
   $("kpis").innerHTML=k.map(([a,b])=>`<div class="kpi"><span>${a}</span><b>${b}</b></div>`).join("");
-  const ventas={};D.movs.filter(m=>m.tipo==="Cobro").forEach(m=>ventas[m.punto]=(ventas[m.punto]||0)-m.monto);
+  const ventas={};D.movs.filter(m=>m.tipo==="Cobro"||m.tipo==="Anulación").forEach(m=>ventas[m.punto]=(ventas[m.punto]||0)-m.monto);
   const e=Object.entries(ventas).sort((a,b)=>b[1]-a[1]),mx=Math.max(1,...e.map(x=>x[1]));
   $("bars").innerHTML=e.length?e.map(([p,v])=>`<div class="bar"><span>${esc(p)}</span><i style="width:${v/mx*100}%"></i><em>${money(v)}</em></div>`).join(""):`<div class="empty"><b>Sin ventas todavía</b>Aparecerán aquí cuando se cobre en un punto.</div>`;
   const dif=r2(rec-cob-dev-saldo);
-  $("caja").innerHTML=`<tr><td>Recargas recibidas</td><td class="num">${money(rec)}</td></tr><tr><td>Consumos realizados</td><td class="num">${money(cob)}</td></tr><tr><td>Saldo devuelto</td><td class="num">${money(dev)}</td></tr><tr><td>Saldo pendiente en manillas</td><td class="num">${money(saldo)}</td></tr><tr><td><strong>Diferencia</strong></td><td class="num"><span class="pill ${dif===0?"p-ok":"p-bad"}">${money(dif)}</span></td></tr>`;
+  $("caja").innerHTML=`<tr><td>Recargas recibidas</td><td class="num">${money(rec)}</td></tr><tr><td>Consumos realizados (menos anulaciones)</td><td class="num">${money(cob)}</td></tr><tr><td>Saldo devuelto</td><td class="num">${money(dev)}</td></tr><tr><td>Saldo pendiente en manillas</td><td class="num">${money(saldo)}</td></tr><tr><td><strong>Diferencia</strong></td><td class="num"><span class="pill ${dif===0?"p-ok":"p-bad"}">${money(dif)}</span></td></tr>`;
 }
 
 /* manillas */
@@ -514,6 +522,24 @@ $("f-rec").onsubmit=async e=>{e.preventDefault();
     {el:"rc-msg",ok:r=>`✓ Recarga registrada · #${esc(r.cod)} · ${money(r.antes)} → <strong>${money(r.saldo)}</strong>`});
   if(r){$("rc-monto").value="";toast("Recarga de <b>"+money(r.saldo-r.antes)+"</b> registrada")}
 };
+function renderTurno(){
+  const box=$("turno-box"),r=yo().rol;
+  if(!["admin","caja"].includes(r)){box.hidden=true;return}
+  box.hidden=false;const t=D.miTurno;
+  if(!t){
+    box.innerHTML=`<h3>Mi turno de caja</h3><p class="sub" style="margin:0 0 12px">${r==="caja"?"Abre tu turno para poder recargar y devolver saldo.":"Opcional para el Administrador: abre un turno para rendir el efectivo que recibas."}</p>
+    <form class="row" id="f-abrir"><div><label for="tu-ini">Efectivo inicial en caja</label><input id="tu-ini" type="number" min="0" step="0.01" placeholder="0"></div><button class="primary" type="submit">Abrir turno</button></form><div id="tu-msg" style="margin-top:8px"></div>`;
+    $("f-abrir").onsubmit=e=>{e.preventDefault();accion(()=>api("POST","turno/abrir",{inicial:$("tu-ini").value}),{ok:"Turno abierto"})};
+    return;
+  }
+  const hora=new Date(t.abierto).toLocaleTimeString("es-BO",{hour:"2-digit",minute:"2-digit"});
+  box.innerHTML=`<h3>Mi turno de caja · abierto desde las ${hora}</h3>
+  <div class="kpis" style="margin-bottom:14px">${[["Efectivo inicial",money(t.inicial)],["Recargas en efectivo",money(t.recargasEfectivo)],["Recargas por otros medios",money(t.recargasOtros)],["Devoluciones",money(t.devoluciones)],["Efectivo esperado",money(t.esperadoActual)]].map(([a,b])=>`<div class="kpi"><span>${a}</span><b>${b}</b></div>`).join("")}</div>
+  <form class="row" id="f-cerrar"><div><label for="tu-dec">Efectivo contado al cerrar</label><input id="tu-dec" type="number" min="0" step="0.01" placeholder="0"></div><button class="btn danger" type="submit">Cerrar turno</button></form><div id="tu-msg" style="margin-top:8px"></div>`;
+  $("f-cerrar").onsubmit=async e=>{e.preventDefault();
+    const res=await accion(()=>api("POST","turno/cerrar",{declarado:$("tu-dec").value}),{el:"tu-msg",ok:x=>"✓ Turno cerrado"});
+    if(res){const d=res.diferencia;$("turno-box").insertAdjacentHTML("beforeend",`<div class="msg ${d===0?"":"err"}" style="margin-top:12px">Turno cerrado. Esperado ${money(res.esperado)} · Contado ${money(res.declarado)} · <strong>${d===0?"Cuadra exacto":d>0?"Sobra "+money(d):"Falta "+money(-d)}</strong></div>`)}};
+}
 function renderRecargas(){
   const v=$("rc-met").value;
   $("rc-met").innerHTML=D.metodos.length?D.metodos.map(t=>`<option ${t===v?"selected":""}>${esc(t)}</option>`).join(""):`<option value="">Sin métodos</option>`;
@@ -585,9 +611,32 @@ function renderReportes(){
   const f=$("r-fecha").value,p=$("r-punto").value,o=$("r-op").value,t=$("r-tipo").value;
   const L=D.movs.filter(m=>(!f||m.f===f)&&(!p||m.punto===p)&&(!o||m.op===o)&&(!t||m.tipo===t)).slice().reverse();
   const sum=tp=>L.filter(m=>m.tipo===tp).reduce((a,m)=>a+Math.abs(m.monto),0);
-  $("r-kpis").innerHTML=[["Movimientos",L.length],["Recargas",money(sum("Recarga"))],["Cobros",money(sum("Cobro"))],["Devoluciones",money(sum("Devolución"))]].map(([a,b])=>`<div class="kpi"><span>${a}</span><b>${b}</b></div>`).join("");
-  $("t-movs").innerHTML=`<tr><th>Fecha y hora</th><th>Tipo</th><th>Manilla</th><th>Punto</th><th>Operador</th><th class="num">Monto</th></tr>`+(L.length?L.slice(0,300).map(m=>`<tr><td>${new Date(m.t).toLocaleString("es-BO",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})}</td><td>${m.tipo}${m.met?" · "+esc(m.met):""}</td><td class="mono">#${esc(m.cod)}</td><td>${esc(m.punto)}</td><td>${esc(m.op)}</td><td class="num ${m.monto>0?"plus":"minus"}">${m.monto>0?"+ ":"− "}${money(Math.abs(m.monto))}</td></tr>`).join(""):emptyRow(6,"Sin movimientos","Las recargas, cobros y devoluciones aparecerán aquí."));
+  $("r-kpis").innerHTML=[["Movimientos",L.length],["Recargas",money(sum("Recarga"))],["Cobros",money(sum("Cobro"))],["Anulaciones",money(sum("Anulación"))],["Devoluciones",money(sum("Devolución"))]].map(([a,b])=>`<div class="kpi"><span>${a}</span><b>${b}</b></div>`).join("");
+  const anulados=new Set(D.movs.filter(m=>m.anula).map(m=>m.anula));
+  const puedeAnular=["admin","supervisor"].includes(yo().rol);
+  REP=L;
+  $("t-movs").innerHTML=`<tr><th>Fecha y hora</th><th>Tipo</th><th>Manilla</th><th>Punto</th><th>Operador</th><th class="num">Monto</th><th></th></tr>`+(L.length?L.slice(0,300).map(m=>`<tr><td>${new Date(m.t).toLocaleString("es-BO",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})}</td><td>${m.tipo}${m.met?" · "+esc(m.met):""}${m.motivo?` <span style="color:var(--muted)">· ${esc(m.motivo)}</span>`:""}</td><td class="mono">#${esc(m.cod)}</td><td>${esc(m.punto)}</td><td>${esc(m.op)}</td><td class="num ${m.monto>0?"plus":"minus"}">${m.monto>0?"+ ":"− "}${money(Math.abs(m.monto))}</td><td>${m.tipo==="Cobro"?(anulados.has(m.id)?'<span class="pill p-warn">Anulado</span>':puedeAnular?`<button class="btn sm danger" data-anu="${m.id}">Anular</button>`:""):""}</td></tr>`).join(""):emptyRow(7,"Sin movimientos","Las recargas, cobros y devoluciones aparecerán aquí."));
+  $("t-movs").querySelectorAll("[data-anu]").forEach(b=>b.onclick=()=>{
+    const m=D.movs.find(x=>x.id===+b.dataset.anu);
+    $("anu-box").innerHTML=`<div class="panel" style="margin-bottom:14px;box-shadow:none"><h3>Anular cobro de ${money(-m.monto)} · manilla #${esc(m.cod)} · ${esc(m.punto)}</h3><form class="row" id="f-anu"><div><label for="anu-mot">Motivo (obligatorio)</label><input id="anu-mot" placeholder="Ej.: monto digitado mal" maxlength="120" autocomplete="off"></div><button class="primary" type="submit">Anular y devolver saldo</button><button class="btn" type="button" id="anu-x">Cancelar</button></form><div id="anu-msg" style="margin-top:8px"></div></div>`;
+    $("anu-mot").focus();$("anu-x").onclick=()=>$("anu-box").innerHTML="";
+    $("f-anu").onsubmit=async e=>{e.preventDefault();const r=await accion(()=>api("POST",`movimientos/${m.id}/anular`,{motivo:$("anu-mot").value}),{el:"anu-msg",ok:r=>`✓ Cobro anulado. Se devolvieron ${money(r.devuelto)} a la manilla #${esc(r.cod)}.`});if(r){$("anu-box").innerHTML="";toast(`Cobro anulado · <b>${money(r.devuelto)}</b> devuelto`)}};
+  });
+  const T=D.turnos||[];
+  $("t-turnos").innerHTML=`<tr><th>Cajero</th><th>Apertura</th><th>Cierre</th><th class="num">Inicial</th><th class="num">Esperado</th><th class="num">Contado</th><th class="num">Diferencia</th></tr>`+(T.length?T.map(t=>{const f=x=>x?new Date(x).toLocaleString("es-BO",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}):"—";const d=t.diferencia;
+    return `<tr><td>${esc(t.usuario)}</td><td>${f(t.abierto)}</td><td>${t.cerrado?f(t.cerrado):'<span class="pill p-ok">Abierto</span>'}</td><td class="num">${money(t.inicial)}</td><td class="num">${t.esperado==null?"—":money(t.esperado)}</td><td class="num">${t.declarado==null?"—":money(t.declarado)}</td><td class="num">${d==null?"—":`<span class="pill ${d===0?"p-ok":"p-bad"}">${d===0?"Cuadra":d>0?"Sobra "+money(d):"Falta "+money(-d)}</span>`}</td></tr>`}).join(""):emptyRow(7,"Sin turnos todavía","Los cajeros abren y cierran su turno desde Recargas."));
 }
+let REP=[];
+$("r-csv").onclick=()=>{
+  if(!REP.length){toast("No hay movimientos para exportar");return}
+  const q=v=>{v=String(v??"");return /[";\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v};
+  const filas=[["Fecha","Hora","Tipo","Método","Motivo","Manilla","Punto","Operador","Monto"]].concat(REP.map(m=>{const d=new Date(m.t);
+    return [d.toLocaleDateString("es-BO"),d.toLocaleTimeString("es-BO",{hour:"2-digit",minute:"2-digit"}),m.tipo,m.met||"",m.motivo||"",m.cod,m.punto,m.op,String(m.monto).replace(".",",")]}));
+  const csv="\ufeff"+filas.map(f=>f.map(q).join(";")).join("\r\n");
+  const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8"}));
+  a.download="movimientos-"+($("r-fecha").value||new Date().toISOString().slice(0,10))+".csv";document.body.appendChild(a);a.click();a.remove();
+  toast("Exportados "+REP.length+" movimientos");
+};
 ["r-fecha","r-punto","r-op","r-tipo"].forEach(i=>$(i).onchange=renderReportes);
 
 /* configuración */
@@ -628,14 +677,16 @@ const PERM=[
   ["Recargar saldo",["admin","caja"]],
   ["Cobrar en punto de consumo",["admin","punto"]],
   ["Cerrar cuentas y devolver saldo",["admin","caja","supervisor"]],
-  ["Ver reportes de movimientos",["admin","supervisor","contador"]],
+  ["Ver reportes de movimientos y exportarlos",["admin","supervisor","contador"]],
+  ["Anular cobros (con motivo)",["admin","supervisor"]],
+  ["Abrir y cerrar turno de caja",["admin","caja"]],
   ["Configurar puntos, usuarios y políticas",["admin"]]];
 function renderPerm(){
   const R=["admin","supervisor","caja","punto","contador"];
   $("t-perm").innerHTML=`<tr><th>Acción</th>${R.map(r=>`<th style="text-align:center">${ROL[r]}</th>`).join("")}</tr>`+
     PERM.map(([a,rs])=>`<tr><td>${a}</td>${R.map(r=>`<td style="text-align:center">${rs.includes(r)?'<span class="pill p-ok">Sí</span>':'<span style="color:var(--muted)">—</span>'}</td>`).join("")}</tr>`).join("");
 }
-function renderAll(){renderPerm();renderInicio();renderManillas();renderRecargas();renderReportes();renderConfig();renderCierre();if(C.paso===0)phoneUI()}
+function renderAll(){renderPerm();renderInicio();renderManillas();renderTurno();renderRecargas();renderReportes();renderConfig();renderCierre();if(C.paso===0)phoneUI()}
 
 /* arranque */
 (async()=>{

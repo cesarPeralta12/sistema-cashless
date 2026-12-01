@@ -14,7 +14,11 @@ const PERMISOS = {
   cerrar:       ['admin', 'caja', 'supervisor'],
   reportes:     ['admin', 'supervisor', 'contador'],
   configurar:   ['admin'],
+  anular:       ['admin', 'supervisor'],
+  turno:        ['admin', 'caja'],
 };
+// Una recarga cuenta como efectivo en el turno si su método contiene "efectivo".
+const ES_EFECTIVO = "met ILIKE '%efectivo%'";
 const ROLES = ['admin', 'supervisor', 'caja', 'punto', 'contador'];
 
 class Fallo extends Error {
@@ -141,8 +145,11 @@ function crearApp(pool) {
       pool.query('SELECT nombre FROM tipos ORDER BY creado'),
       pool.query('SELECT nombre FROM metodos ORDER BY creado'),
       pool.query('SELECT cod, est, cli, tipo, saldo FROM manillas ORDER BY cod'),
-      pool.query('SELECT id, t, tipo, cod, monto, punto, op, met FROM movimientos ORDER BY id DESC LIMIT 2000'),
+      pool.query('SELECT id, t, tipo, cod, monto, punto, op, met, anula, motivo, turno_id FROM movimientos ORDER BY id DESC LIMIT 2000'),
     ]);
+    const tu = await pool.query('SELECT * FROM turnos ORDER BY id DESC LIMIT 100');
+    const yo = await usuario(req);
+    const mio = await pool.query('SELECT * FROM turnos WHERE usuario_id = $1 AND cerrado IS NULL', [yo.id]);
     const c = cfg.rows[0];
     const manillas = {};
     for (const m of ma.rows) manillas[m.cod] = { ...m, saldo: aUnidades(m.saldo) };
@@ -154,8 +161,98 @@ function crearApp(pool) {
       tipos: tp.rows.map((r) => r.nombre),
       metodos: mt.rows.map((r) => r.nombre),
       manillas,
-      movs: mv.rows.reverse().map((m) => ({ ...m, id: Number(m.id), t: new Date(m.t).getTime(), monto: aUnidades(m.monto) })),
+      movs: mv.rows.reverse().map((m) => ({ ...m, id: Number(m.id), anula: m.anula ? Number(m.anula) : null, turno_id: m.turno_id ? Number(m.turno_id) : null, t: new Date(m.t).getTime(), monto: aUnidades(m.monto) })),
+      turnos: tu.rows.map(fmtTurno),
+      miTurno: mio.rows[0] ? await resumenTurno(pool, mio.rows[0]) : null,
     });
+  }));
+
+  // ---------- turnos de caja ----------
+  function fmtTurno(t) {
+    return {
+      id: Number(t.id), usuario: t.usuario, usuario_id: t.usuario_id,
+      abierto: new Date(t.abierto).getTime(), cerrado: t.cerrado ? new Date(t.cerrado).getTime() : null,
+      inicial: aUnidades(t.inicial),
+      esperado: t.esperado == null ? null : aUnidades(t.esperado),
+      declarado: t.declarado == null ? null : aUnidades(t.declarado),
+      diferencia: t.declarado == null ? null : aUnidades(Number(t.declarado) - Number(t.esperado)),
+    };
+  }
+  // Totales de un turno: efectivo esperado = inicial + recargas en efectivo − devoluciones.
+  async function resumenTurno(c, t) {
+    const { rows } = await c.query(
+      `SELECT
+         COALESCE(SUM(monto) FILTER (WHERE tipo='Recarga' AND ${ES_EFECTIVO}),0) AS efectivo,
+         COALESCE(SUM(monto) FILTER (WHERE tipo='Recarga' AND NOT ${ES_EFECTIVO}),0) AS otros,
+         COALESCE(-SUM(monto) FILTER (WHERE tipo='Devolución'),0) AS devoluciones,
+         COUNT(*) FILTER (WHERE tipo='Recarga') AS n_recargas
+       FROM movimientos WHERE turno_id = $1`, [t.id]);
+    const r = rows[0];
+    const esperado = Number(t.inicial) + Number(r.efectivo) - Number(r.devoluciones);
+    return {
+      ...fmtTurno(t),
+      recargasEfectivo: aUnidades(r.efectivo), recargasOtros: aUnidades(r.otros),
+      devoluciones: aUnidades(r.devoluciones), nRecargas: Number(r.n_recargas),
+      esperadoActual: aUnidades(esperado), esperadoCent: esperado,
+    };
+  }
+  async function turnoAbierto(c, usuarioId) {
+    const { rows } = await c.query('SELECT * FROM turnos WHERE usuario_id = $1 AND cerrado IS NULL', [usuarioId]);
+    return rows[0] || null;
+  }
+  // El perfil Caja necesita un turno abierto para mover efectivo.
+  async function turnoRequerido(c, u) {
+    const t = await turnoAbierto(c, u.id);
+    if (!t && u.rol === 'caja') throw new Fallo(409, 'Abre tu turno de caja antes de recargar o devolver saldo.');
+    return t;
+  }
+
+  app.post('/api/turno/abrir', puede('turno'), h(async (req, res) => {
+    const ini = req.body.inicial === '' || req.body.inicial == null ? 0 : Number(req.body.inicial);
+    if (!Number.isFinite(ini) || ini < 0) throw new Fallo(400, 'El efectivo inicial no es válido.');
+    try {
+      await pool.query('INSERT INTO turnos (usuario_id, usuario, inicial) VALUES ($1, $2, $3)', [req.u.id, req.u.nombre, Math.round(ini * 100)]);
+    } catch (e) {
+      if (e.code === '23505') throw new Fallo(409, 'Ya tienes un turno abierto.');
+      throw e;
+    }
+    res.status(201).json({ ok: true });
+  }));
+
+  app.post('/api/turno/cerrar', puede('turno'), h(async (req, res) => {
+    const dec = Number(req.body.declarado);
+    if (req.body.declarado === '' || !Number.isFinite(dec) || dec < 0) throw new Fallo(400, 'Ingresa el efectivo contado.');
+    const r = await tx(async (c) => {
+      const t = await turnoAbierto(c, req.u.id);
+      if (!t) throw new Fallo(409, 'No tienes un turno abierto.');
+      const s = await resumenTurno(c, t);
+      const upd = await c.query('UPDATE turnos SET cerrado = now(), esperado = $2, declarado = $3 WHERE id = $1 RETURNING *',
+        [t.id, s.esperadoCent, Math.round(dec * 100)]);
+      return { ...s, ...fmtTurno(upd.rows[0]) };
+    });
+    res.json(r);
+  }));
+
+  // ---------- anulaciones ----------
+  app.post('/api/movimientos/:id/anular', puede('anular'), h(async (req, res) => {
+    const id = Number(req.params.id);
+    const motivo = texto(req.body.motivo, 'El motivo de la anulación', 120);
+    const r = await tx(async (c) => {
+      const { rows } = await c.query('SELECT * FROM movimientos WHERE id = $1 FOR UPDATE', [id]);
+      const m = rows[0];
+      if (!m) throw new Fallo(404, 'Movimiento no encontrado.');
+      if (m.tipo !== 'Cobro') throw new Fallo(400, 'Solo se pueden anular cobros.');
+      const ya = await c.query('SELECT 1 FROM movimientos WHERE anula = $1', [id]);
+      if (ya.rowCount) throw new Fallo(409, 'Ese cobro ya fue anulado.');
+      const man = await manillaPara(c, m.cod);
+      if (man.est === 'Disponible') throw new Fallo(409, `La manilla #${m.cod} ya fue devuelta y liberada; resuelve la devolución en caja.`);
+      const monto = -Number(m.monto);
+      const u = await c.query('UPDATE manillas SET saldo = saldo + $2 WHERE cod = $1 RETURNING saldo', [m.cod, monto]);
+      await c.query("INSERT INTO movimientos (tipo,cod,monto,punto,op,anula,motivo) VALUES ('Anulación',$1,$2,$3,$4,$5,$6)",
+        [m.cod, monto, m.punto, req.u.nombre, id, motivo]);
+      return { cod: m.cod, devuelto: aUnidades(monto), saldo: aUnidades(u.rows[0].saldo) };
+    });
+    res.json(r);
   }));
 
   // ---------- configuración ----------
@@ -212,7 +309,7 @@ function crearApp(pool) {
 
   app.post('/api/reset', puede('configurar'), h(async (_req, res) => {
     await tx(async (c) => {
-      await c.query('TRUNCATE movimientos, manillas, puntos, tipos, metodos RESTART IDENTITY');
+      await c.query('TRUNCATE movimientos, manillas, puntos, tipos, metodos, turnos RESTART IDENTITY');
       await c.query("DELETE FROM usuarios WHERE id NOT IN ('u1','u2','u3','u4','u5')");
       await c.query("UPDATE config SET moneda='Bs', pol_devolver=TRUE, pol_mantener=TRUE, pol_cerrar=TRUE WHERE id = 1");
     });
@@ -295,10 +392,11 @@ function crearApp(pool) {
     const r = await tx(async (c) => {
       const ok = await c.query('SELECT 1 FROM metodos WHERE nombre=$1', [metodo]);
       if (!ok.rowCount) throw new Fallo(400, 'Ese método de recarga no existe.');
+      const turno = await turnoRequerido(c, req.u);
       const m = await manillaPara(c, cod);
       if (m.est !== 'Activa') throw new Fallo(409, `La manilla #${cod} no está activa (${m.est.toLowerCase()}).`);
       const u = await c.query('UPDATE manillas SET saldo = saldo + $2 WHERE cod=$1 RETURNING saldo', [cod, monto]);
-      await c.query("INSERT INTO movimientos (tipo,cod,monto,punto,op,met) VALUES ('Recarga',$1,$2,'Caja',$3,$4)", [cod, monto, req.u.nombre, metodo]);
+      await c.query("INSERT INTO movimientos (tipo,cod,monto,punto,op,met,turno_id) VALUES ('Recarga',$1,$2,'Caja',$3,$4,$5)", [cod, monto, req.u.nombre, metodo, turno ? turno.id : null]);
       return { antes: aUnidades(m.saldo), saldo: aUnidades(u.rows[0].saldo) };
     });
     res.status(201).json({ cod, ...r });
@@ -339,7 +437,8 @@ function crearApp(pool) {
       const s = Number(m.saldo);
       if (accion === 'devolver') {
         if (!pol.pol_devolver) throw new Fallo(403, 'La devolución de saldo está desactivada.');
-        if (s > 0) await c.query("INSERT INTO movimientos (tipo,cod,monto,punto,op) VALUES ('Devolución',$1,$2,'Caja',$3)", [cod, -s, req.u.nombre]);
+        const turno = s > 0 ? await turnoRequerido(c, req.u) : null;
+        if (s > 0) await c.query("INSERT INTO movimientos (tipo,cod,monto,punto,op,turno_id) VALUES ('Devolución',$1,$2,'Caja',$3,$4)", [cod, -s, req.u.nombre, turno ? turno.id : null]);
         await c.query("UPDATE manillas SET est='Disponible', cli='', tipo='', saldo=0 WHERE cod=$1", [cod]);
         return { mensaje: 'Saldo devuelto. La manilla quedó disponible.', devuelto: aUnidades(s) };
       }

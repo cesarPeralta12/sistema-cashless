@@ -19,6 +19,12 @@ Sistema cashless independiente con manillas NFC: servidor (Node.js + Express) y 
 - La sesión dura 12 horas y se guarda en una cookie HttpOnly. Las claves se guardan cifradas (scrypt).
 - La contraseña inicial del Administrador se define con la variable `ADMIN_PASSWORD` (solo se aplica si aún no tiene contraseña). Los demás usuarios reciben su clave desde **Configuración → Usuarios y permisos**.
 
+## Anulaciones, turnos y exportación
+
+- **Anular un cobro** (Administrador o Supervisor, desde Reportes): exige un motivo, devuelve el saldo a la manilla y queda registrado. Un cobro solo se puede anular una vez.
+- **Turno de caja** (Caja / Recepción; opcional para el Administrador, desde Recargas): se abre con el efectivo inicial; las recargas y devoluciones quedan asociadas al turno; al cerrar se declara el efectivo contado y se calcula la diferencia. Cuenta como efectivo todo método de recarga cuyo nombre contenga "efectivo". El perfil Caja no puede recargar ni devolver sin turno abierto.
+- **Exportar a Excel** (Reportes): descarga los movimientos filtrados en CSV (separador `;`).
+
 ## Ejecutar en local
 
 ```
@@ -69,3 +75,5 @@ Las pruebas borran y recrean las tablas de esa base: usa una base solo para prue
 | POST | /api/recargas | Admin, Caja |
 | POST | /api/cobros | Admin, Punto de consumo |
 | POST | /api/cierre/:cod | Admin, Supervisor, Caja |
+| POST | /api/movimientos/:id/anular | Admin, Supervisor |
+| POST | /api/turno/abrir · /api/turno/cerrar | Admin, Caja |

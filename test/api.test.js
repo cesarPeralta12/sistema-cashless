@@ -10,14 +10,14 @@ let pool, server, base;
 const cookies = {};
 before(async () => {
   pool = crearPool(process.env.DATABASE_URL);
-  await pool.query('DROP TABLE IF EXISTS movimientos, manillas, puntos, tipos, metodos, usuarios, config');
+  await pool.query('DROP TABLE IF EXISTS sesiones, turnos, movimientos, manillas, puntos, tipos, metodos, usuarios, config CASCADE');
   await prepararBase(pool);
   server = crearApp(pool).listen(0);
   base = `http://127.0.0.1:${server.address().port}/api/`;
   // Claves de prueba: admin con contraseña; el resto se asigna desde la API.
   await pool.query("UPDATE usuarios SET clave_hash = $1 WHERE id = 'u1'", [hashClave('admin-prueba-123')]);
   cookies.u1 = await login('u1', 'admin-prueba-123');
-  for (const [id, clave] of [['u4', '4444'], ['u5', 'contador-prueba']]) {
+  for (const [id, clave] of [['u2', 'supervisor-prueba'], ['u3', '3333'], ['u4', '4444'], ['u5', 'contador-prueba']]) {
     const r = await api('PUT', `usuarios/${id}/clave`, { clave });
     assert.equal(r.status, 200);
     cookies[id] = await login(id, clave);
@@ -106,7 +106,7 @@ test('control de caja cuadra', async () => {
   const { body } = await api('GET', 'estado');
   const sum = (t) => body.movs.filter((m) => m.tipo === t).reduce((a, m) => a + m.monto, 0);
   const saldo = Object.values(body.manillas).reduce((a, m) => a + m.saldo, 0);
-  const dif = Math.round((sum('Recarga') + sum('Cobro') + sum('Devolución') - saldo) * 100);
+  const dif = Math.round((sum('Recarga') + sum('Cobro') + sum('Anulación') + sum('Devolución') + sum('Traspaso') - saldo) * 100);
   assert.equal(dif, 0);
 });
 
@@ -128,4 +128,39 @@ test('inicio de sesión: clave incorrecta, bloqueo, PIN inválido y cierre de se
   await fetch(base + 'logout', { method: 'POST', headers: { Cookie: c } });
   const r = await fetch(base + 'estado', { headers: { Cookie: c } });
   assert.equal(r.status, 401);
+});
+
+test('anular un cobro devuelve el saldo una sola vez y solo con permiso', async () => {
+  cookies.u4 = await login('u4', '5555'); // el PIN se cambió en la prueba anterior
+  assert.equal((await api('POST', 'manillas/registrar', { desde: 10, cantidad: 2 })).status, 201);
+  assert.equal((await api('POST', 'manillas/10/activar', {})).status, 200);
+  await api('POST', 'recargas', { cod: '10', monto: 60, metodo: 'Efectivo' });
+  await api('POST', 'cobros', { cod: '10', monto: 25, punto: 'Barra 1' });
+  const { body } = await api('GET', 'estado');
+  const cobro = body.movs.filter((m) => m.tipo === 'Cobro' && m.cod === '000010').pop();
+  assert.equal((await api('POST', `movimientos/${cobro.id}/anular`, { motivo: 'x' }, 'u4')).status, 403);
+  assert.equal((await api('POST', `movimientos/${cobro.id}/anular`, {}, 'u2')).status, 400);
+  const r = await api('POST', `movimientos/${cobro.id}/anular`, { motivo: 'monto equivocado' }, 'u2');
+  assert.equal(r.status, 200);
+  assert.equal(r.body.saldo, 60);
+  assert.equal((await api('POST', `movimientos/${cobro.id}/anular`, { motivo: 'otra vez' }, 'u2')).status, 409);
+});
+
+test('turno de caja: obligatorio para Caja, calcula efectivo esperado y diferencia', async () => {
+  await api('POST', 'metodos', { nombre: 'QR' });
+  await api('POST', 'manillas/11/activar', {});
+  // sin turno, Caja no puede recargar
+  assert.equal((await api('POST', 'recargas', { cod: '11', monto: 10, metodo: 'Efectivo' }, 'u3')).status, 409);
+  assert.equal((await api('POST', 'turno/abrir', { inicial: 100 }, 'u3')).status, 201);
+  assert.equal((await api('POST', 'turno/abrir', { inicial: 0 }, 'u3')).status, 409);
+  await api('POST', 'recargas', { cod: '11', monto: 50, metodo: 'Efectivo' }, 'u3');
+  await api('POST', 'recargas', { cod: '11', monto: 30, metodo: 'QR' }, 'u3');
+  const est = await api('GET', 'estado', null, 'u3');
+  assert.equal(est.body.miTurno.esperadoActual, 150);
+  const cierre = await api('POST', 'turno/cerrar', { declarado: 145 }, 'u3');
+  assert.equal(cierre.status, 200);
+  assert.equal(cierre.body.esperado, 150);
+  assert.equal(cierre.body.diferencia, -5);
+  // Punto de consumo no maneja turnos
+  assert.equal((await api('POST', 'turno/abrir', { inicial: 0 }, 'u4')).status, 403);
 });
