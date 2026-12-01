@@ -1,0 +1,17 @@
+{
+  "name": "sistema-cashless",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Sistema cashless con manillas NFC: servidor y base de datos",
+  "main": "server.js",
+  "type": "commonjs",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/api.test.js"
+  },
+  "dependencies": {
+    "express": "4.21.2",
+    "pg": "8.13.1"
+  }
+}

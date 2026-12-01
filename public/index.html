@@ -316,40 +316,58 @@ input:focus,select:focus{border-color:var(--accent)}
     </div>
     <div class="panel">
       <h3>Datos</h3>
-      <p class="sub" style="margin:0 0 12px">Los datos se guardan solo en este navegador. Es un prototipo: no hay servidor.</p>
+      <p class="sub" style="margin:0 0 12px">Borra manillas, movimientos y configuración del servidor para todos los usuarios.</p>
       <button class="btn danger" id="reset" type="button">Borrar todos los datos</button>
       <div id="reset-c"></div>
     </div>
   </div>
 </section>
 
-<div class="foot"><span>Prototipo · los datos se guardan solo en este navegador</span><span id="foot-who"></span></div>
+<div class="foot"><span>Datos guardados en el servidor</span><span id="foot-who"></span></div>
 </div>
 <div class="toast" id="toast" hidden role="status"></div>
 
 <script>
-const KEY="cashless-v1";
-const BASE_USERS=()=>[{id:"u1",nombre:"Administrador",rol:"admin"},{id:"u2",nombre:"Supervisor",rol:"supervisor"},{id:"u3",nombre:"Caja 1",rol:"caja"},{id:"u4",nombre:"Punto 1",rol:"punto"},{id:"u5",nombre:"Contador",rol:"contador"}];
-const blank=()=>({puntos:[],usuarios:BASE_USERS(),tipos:[],metodos:[],manillas:{},movs:[],moneda:"Bs",pol:{devolver:true,mantener:true,cerrar:true},sesion:"u1",seq:1});
-let D;
-try{D=JSON.parse(localStorage.getItem(KEY))||blank()}catch(e){D=blank()}
-/* datos guardados antes de los perfiles nuevos: agregar los usuarios base que falten */
-BASE_USERS().forEach(b=>{if(!D.usuarios.some(u=>u.rol===b.rol)&&!D.usuarios.some(u=>u.id===b.id))D.usuarios.push(b)});
-const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(D))}catch(e){}};
+/* Cliente: toda la información viene del servidor (/api). El navegador solo recuerda qué usuario está operando. */
+const SKEY="cashless-sesion";
+let D={puntos:[],usuarios:[],tipos:[],metodos:[],manillas:{},movs:[],moneda:"Bs",pol:{devolver:true,mantener:true,cerrar:true},sesion:"u1"};
+try{D.sesion=localStorage.getItem(SKEY)||"u1"}catch(e){}
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const money=n=>esc(D.moneda)+" "+(+n).toLocaleString("es-BO",{minimumFractionDigits:0,maximumFractionDigits:2});
 const r2=n=>Math.round(n*100)/100;
 const pad=n=>String(n).padStart(6,"0");
 const norm=c=>{c=String(c).trim().replace(/^#/,"");return /^\d+$/.test(c)?pad(+c):c};
-const yo=()=>D.usuarios.find(u=>u.id===D.sesion)||D.usuarios[0];
+const yo=()=>D.usuarios.find(u=>u.id===D.sesion)||D.usuarios[0]||{id:"u1",nombre:"Administrador",rol:"admin"};
 const ROL={admin:"Administrador",supervisor:"Supervisor",caja:"Caja / Recepción",punto:"Punto de consumo",contador:"Contador"};
-const hoy=()=>{const d=new Date();return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0")};
-function mov(tipo,cod,monto,punto,extra){D.movs.push(Object.assign({id:D.seq++,t:Date.now(),f:hoy(),tipo,cod,monto:r2(monto),punto:punto||"Caja",op:yo().nombre},extra||{}));}
+const fechaLocal=t=>{const d=new Date(t);return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0")};
 let tt;function toast(h){const t=$("toast");t.innerHTML=h;t.hidden=false;clearTimeout(tt);tt=setTimeout(()=>t.hidden=true,2600)}
-const msg=(el,txt,err)=>{$(el).innerHTML=txt?`<div class="msg ${err?"err":""}">${txt}</div>`:""};
+const msg=(el,txt,err)=>{const e=$(el);if(e)e.innerHTML=txt?`<div class="msg ${err?"err":""}">${txt}</div>`:""};
 const pill=e=>`<span class="pill ${e==="Activa"?"p-ok":e==="Bloqueada"?"p-bad":e==="Cerrada"?"p-warn":"p-mute"}">${e}</span>`;
 const emptyRow=(cols,t,s)=>`<tr><td colspan="${cols}"><div class="empty"><b>${t}</b>${s||""}</div></td></tr>`;
+
+/* ---- conexión con el servidor ---- */
+async function api(method,path,body){
+  let r;
+  try{
+    r=await fetch("api/"+path,{method,headers:{"Content-Type":"application/json","X-Usuario":D.sesion},body:body?JSON.stringify(body):undefined});
+  }catch(e){throw new Error("Sin conexión con el servidor. Revisa tu internet e inténtalo de nuevo.")}
+  let j={};try{j=await r.json()}catch(e){}
+  if(!r.ok) throw new Error(j.error||"Error del servidor ("+r.status+").");
+  return j;
+}
+async function cargar(){
+  const d=await api("GET","estado");
+  Object.assign(D,d);
+  D.movs.forEach(m=>m.f=fechaLocal(m.t));
+  if(!D.usuarios.some(u=>u.id===D.sesion)){D.sesion="u1";try{localStorage.setItem(SKEY,"u1")}catch(e){}}
+}
+async function refrescar(){try{await cargar()}catch(e){toast(esc(e.message))}renderSesion(false);renderAll()}
+/* Ejecuta una acción: llama al servidor, recarga datos y muestra el resultado. */
+async function accion(fn,{ok,el,err}={}){
+  try{const r=await fn();await cargar();renderAll();if(ok){const t=typeof ok==="function"?ok(r):ok;if(el)msg(el,t);else toast(t)}return r}
+  catch(e){if(el)msg(el,esc(e.message),1);else toast(esc(e.message));if(err)err(e);return null}
+}
 
 /* sesión y pestañas */
 let vista="inicio";
@@ -358,7 +376,7 @@ function renderSesion(){
   const r=yo().rol;
   document.querySelectorAll("#tabs button").forEach(b=>b.hidden=!b.dataset.r.split(" ").includes(r));
   const vis=[...document.querySelectorAll("#tabs button")].filter(b=>!b.hidden);
-  if(!vis.some(b=>b.dataset.v===vista)) vista=vis[0].dataset.v;
+  if(vis.length&&!vis.some(b=>b.dataset.v===vista)) vista=vis[0].dataset.v;
   show(vista);
   $("foot-who").textContent="Sesión: "+yo().nombre+" ("+ROL[r]+")";
 }
@@ -367,8 +385,8 @@ function show(v){
   document.querySelectorAll("#tabs button").forEach(b=>b.setAttribute("aria-selected",b.dataset.v===v));
   document.querySelectorAll("section").forEach(s=>s.hidden=s.id!=="v-"+v);
 }
-$("who").onchange=e=>{D.sesion=e.target.value;save();C={paso:0,punto:"",monto:""};renderSesion();renderAll()};
-document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>show(b.dataset.v));
+$("who").onchange=e=>{D.sesion=e.target.value;try{localStorage.setItem(SKEY,D.sesion)}catch(x){}C={paso:0,punto:"",monto:""};refrescar()};
+document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>{show(b.dataset.v);refrescar()});
 
 /* inicio */
 function totales(){
@@ -387,7 +405,7 @@ function renderInicio(){
     ["Registra manillas","Carga los códigos de tus manillas.",M.length>0,"manillas"],
     ["Activa y recarga","Asigna una manilla y carga saldo.",D.movs.some(m=>m.tipo==="Recarga"),"manillas"]];
   $("steps").innerHTML=pasos.map(([t,s,ok,v],i)=>`<div class="step ${ok?"done":""}"><span class="n">${ok?"✓":i+1}</span><div><strong>${t}</strong><p>${s}</p>${ok?"":`<button class="btn sm" data-go="${v}">Ir</button>`}</div></div>`).join("");
-  $("steps").hidden=pasos.every(p=>p[2]);
+  $("steps").hidden=pasos.every(p=>p[2])||yo().rol!=="admin";
   $("steps").querySelectorAll("[data-go]").forEach(b=>b.onclick=()=>show(b.dataset.go));
   const k=[["Manillas registradas",M.length.toLocaleString("es-BO")],["Manillas activas",M.filter(m=>m.est==="Activa").length.toLocaleString("es-BO")],["Recargas",money(rec)],["Consumos",money(cob)],["Saldo en manillas",money(saldo)],["Transacciones",D.movs.length.toLocaleString("es-BO")]];
   $("kpis").innerHTML=k.map(([a,b])=>`<div class="kpi"><span>${a}</span><b>${b}</b></div>`).join("");
@@ -400,61 +418,55 @@ function renderInicio(){
 
 /* manillas */
 $("f-reg").onsubmit=e=>{e.preventDefault();
-  const d=Math.floor(+$("reg-desde").value),c=Math.floor(+$("reg-cant").value);
-  if(!(d>=1)||!(c>=1)||c>5000) return msg("reg-msg","Indica un código inicial y una cantidad entre 1 y 5.000.",1);
-  let n=0;for(let i=d;i<d+c;i++){const k=pad(i);if(!D.manillas[k]){D.manillas[k]={cod:k,est:"Disponible",cli:"",tipo:"",saldo:0};n++}}
-  save();renderAll();msg("reg-msg",`✓ ${n} manillas registradas (#${pad(d)} a #${pad(d+c-1)}).${n<c?` ${c-n} ya existían.`:""}`);
+  accion(()=>api("POST","manillas/registrar",{desde:$("reg-desde").value,cantidad:$("reg-cant").value}),
+    {el:"reg-msg",ok:r=>`✓ ${r.creadas} manillas registradas (#${r.desde} a #${r.hasta}).`});
 };
-$("f-asig").onsubmit=e=>{e.preventDefault();
-  const k=norm($("as-cod").value),m=D.manillas[k];
-  if(!m) return msg("as-msg","Esa manilla no está registrada.",1);
-  if(m.est!=="Disponible") return msg("as-msg",`La manilla #${k} está ${m.est.toLowerCase()}.`,1);
-  m.est="Activa";m.cli=$("as-cli").value.trim();m.tipo=$("as-tipo").value;
-  save();renderAll();msg("as-msg",`✓ Manilla #${k} activada${m.cli?" para "+esc(m.cli):""}.`);$("as-cod").value="";$("as-cli").value="";
+$("f-asig").onsubmit=async e=>{e.preventDefault();
+  const k=norm($("as-cod").value),cli=$("as-cli").value.trim();
+  const r=await accion(()=>api("POST",`manillas/${encodeURIComponent(k)}/activar`,{cli,tipo:$("as-tipo").value}),
+    {el:"as-msg",ok:`✓ Manilla #${esc(k)} activada${cli?" para "+esc(cli):""}.`});
+  if(r){$("as-cod").value="";$("as-cli").value=""}
 };
 function renderManillas(){
-  $("as-tipo").innerHTML=D.tipos.length?D.tipos.map(t=>`<option>${esc(t)}</option>`).join(""):`<option value="">Sin tipo</option>`;
+  const tv=$("as-tipo").value;
+  $("as-tipo").innerHTML=D.tipos.length?D.tipos.map(t=>`<option ${t===tv?"selected":""}>${esc(t)}</option>`).join(""):`<option value="">Sin tipo</option>`;
   const q=$("m-q").value.trim().toLowerCase(),f=$("m-est").value;
   const L=Object.values(D.manillas).filter(m=>(!f||m.est===f)&&(!q||m.cod.includes(q)||m.cli.toLowerCase().includes(q)));
   $("t-man").innerHTML=`<tr><th>Manilla</th><th>Cliente</th><th>Tipo</th><th class="num">Saldo</th><th>Estado</th><th></th></tr>`+
     (Object.keys(D.manillas).length===0?emptyRow(6,"No hay manillas registradas","Registra un rango de códigos para empezar."):
      L.length===0?emptyRow(6,"Sin resultados"):
-     L.slice(0,100).map(m=>`<tr><td class="mono">#${m.cod}</td><td>${esc(m.cli||"—")}</td><td>${esc(m.tipo||"—")}</td><td class="num">${money(m.saldo)}</td><td>${pill(m.est)}</td><td><div class="acts">${
-       m.est==="Activa"?`<button class="btn sm danger" data-blq="${m.cod}">Bloquear</button>`:
-       m.est==="Bloqueada"?`<button class="btn sm" data-tras="${m.cod}">Reponer manilla</button>`:
-       m.est==="Cerrada"?`<button class="btn sm" data-lib="${m.cod}">Liberar</button>`:""}</div></td></tr>`).join("")+
+     L.slice(0,100).map(m=>`<tr><td class="mono">#${esc(m.cod)}</td><td>${esc(m.cli||"—")}</td><td>${esc(m.tipo||"—")}</td><td class="num">${money(m.saldo)}</td><td>${pill(m.est)}</td><td><div class="acts">${
+       m.est==="Activa"?`<button class="btn sm danger" data-blq="${esc(m.cod)}">Bloquear</button>`:
+       m.est==="Bloqueada"?`<button class="btn sm" data-tras="${esc(m.cod)}">Reponer manilla</button>`:
+       m.est==="Cerrada"?`<button class="btn sm" data-lib="${esc(m.cod)}">Liberar</button>`:""}</div></td></tr>`).join("")+
      (L.length>100?`<tr><td colspan="6"><div class="empty">Mostrando 100 de ${L.length}. Usa el buscador.</div></td></tr>`:""));
-  $("t-man").querySelectorAll("[data-blq]").forEach(b=>b.onclick=()=>{D.manillas[b.dataset.blq].est="Bloqueada";save();renderAll();toast(`Manilla #${b.dataset.blq} bloqueada`)});
-  $("t-man").querySelectorAll("[data-lib]").forEach(b=>b.onclick=()=>{const m=D.manillas[b.dataset.lib];if(m.saldo>0){toast("La manilla tiene saldo: ciérrala desde Cierre");return}Object.assign(m,{est:"Disponible",cli:"",tipo:"",saldo:0});save();renderAll();toast(`Manilla #${b.dataset.lib} disponible`)});
+  $("t-man").querySelectorAll("[data-blq]").forEach(b=>b.onclick=()=>accion(()=>api("POST",`manillas/${b.dataset.blq}/bloquear`),{ok:`Manilla #${b.dataset.blq} bloqueada`}));
+  $("t-man").querySelectorAll("[data-lib]").forEach(b=>b.onclick=()=>accion(()=>api("POST",`manillas/${b.dataset.lib}/liberar`),{ok:`Manilla #${b.dataset.lib} disponible`}));
   $("t-man").querySelectorAll("[data-tras]").forEach(b=>b.onclick=()=>{
     const k=b.dataset.tras;
     $("perdida").innerHTML=`<div style="margin-top:14px;padding-top:14px;border-top:1px solid var(--line)"><h3>Reponer manilla perdida #${k}</h3><form class="row" id="f-tras"><div><label for="tr-new">Nueva manilla (disponible)</label><input id="tr-new" class="mono" placeholder="000002" autocomplete="off"></div><button class="primary" type="submit">Traspasar ${money(D.manillas[k].saldo)}</button><button class="btn" type="button" id="tr-x">Cancelar</button></form><div id="tr-msg" style="margin-top:8px"></div></div>`;
     $("tr-new").focus();
     $("tr-x").onclick=()=>$("perdida").innerHTML="";
-    $("f-tras").onsubmit=ev=>{ev.preventDefault();const n=norm($("tr-new").value),o=D.manillas[k],m=D.manillas[n];
-      if(!m||m.est!=="Disponible") return msg("tr-msg","La nueva manilla debe estar registrada y disponible.",1);
-      const s=o.saldo;Object.assign(m,{est:"Activa",cli:o.cli,tipo:o.tipo,saldo:s});
-      if(s>0){mov("Traspaso",k,-s);mov("Traspaso",n,s);}o.saldo=0;o.est="Cerrada";
-      save();$("perdida").innerHTML="";renderAll();toast(`Saldo traspasado a #${n}`)};
+    $("f-tras").onsubmit=async ev=>{ev.preventDefault();const n=norm($("tr-new").value);
+      const r=await accion(()=>api("POST",`manillas/${k}/reponer`,{nueva:n}),{el:"tr-msg",ok:`Saldo traspasado a #${esc(n)}`});
+      if(r){$("perdida").innerHTML="";toast(`Saldo traspasado a #${esc(n)}`)}};
   });
 }
 $("m-q").oninput=renderManillas;$("m-est").onchange=renderManillas;
 
 /* recargas */
-$("f-rec").onsubmit=e=>{e.preventDefault();
-  const k=norm($("rc-cod").value),m=D.manillas[k],a=r2(+$("rc-monto").value);
+$("f-rec").onsubmit=async e=>{e.preventDefault();
   if(!D.metodos.length) return msg("rc-msg","Primero agrega un método de recarga en Configuración.",1);
-  if(!m) return msg("rc-msg","Esa manilla no está registrada.",1);
-  if(m.est!=="Activa") return msg("rc-msg",`La manilla #${k} no está activa (${m.est.toLowerCase()}). Actívala en Manillas.`,1);
-  if(!(a>0)) return msg("rc-msg","Ingresa un monto mayor a 0.",1);
-  const ant=m.saldo;m.saldo=r2(m.saldo+a);mov("Recarga",k,a,"Caja",{met:$("rc-met").value});
-  save();renderAll();msg("rc-msg",`✓ Recarga registrada · #${k} · ${money(ant)} → <strong>${money(m.saldo)}</strong>`);$("rc-monto").value="";toast("Recarga de <b>"+money(a)+"</b> registrada");
+  const k=norm($("rc-cod").value),monto=$("rc-monto").value;
+  const r=await accion(()=>api("POST","recargas",{cod:k,monto,metodo:$("rc-met").value}),
+    {el:"rc-msg",ok:r=>`✓ Recarga registrada · #${esc(r.cod)} · ${money(r.antes)} → <strong>${money(r.saldo)}</strong>`});
+  if(r){$("rc-monto").value="";toast("Recarga de <b>"+money(r.saldo-r.antes)+"</b> registrada")}
 };
 function renderRecargas(){
   const v=$("rc-met").value;
   $("rc-met").innerHTML=D.metodos.length?D.metodos.map(t=>`<option ${t===v?"selected":""}>${esc(t)}</option>`).join(""):`<option value="">Sin métodos</option>`;
   const R=D.movs.filter(m=>m.tipo==="Recarga").slice(-8).reverse();
-  $("t-rec").innerHTML=`<tr><th>Hora</th><th>Manilla</th><th>Método</th><th class="num">Monto</th></tr>`+(R.length?R.map(m=>`<tr><td>${new Date(m.t).toLocaleTimeString("es-BO",{hour:"2-digit",minute:"2-digit"})}</td><td class="mono">#${m.cod}</td><td>${esc(m.met||"—")}</td><td class="num plus">+ ${money(m.monto)}</td></tr>`).join(""):emptyRow(4,"Sin recargas todavía"));
+  $("t-rec").innerHTML=`<tr><th>Hora</th><th>Manilla</th><th>Método</th><th class="num">Monto</th></tr>`+(R.length?R.map(m=>`<tr><td>${new Date(m.t).toLocaleTimeString("es-BO",{hour:"2-digit",minute:"2-digit"})}</td><td class="mono">#${esc(m.cod)}</td><td>${esc(m.met||"—")}</td><td class="num plus">+ ${money(m.monto)}</td></tr>`).join(""):emptyRow(4,"Sin recargas todavía"));
 }
 
 /* cobro */
@@ -471,26 +483,26 @@ function phoneUI(){
     <button class="primary" id="go" ${+C.monto>0?"":"disabled"}>Cobrar</button>`;
     $("pp").onchange=e=>{C.punto=e.target.value;phoneUI()};
     P.querySelectorAll("[data-k]").forEach(b=>b.onclick=()=>{const k=b.dataset.k;if(k==="C")C.monto="";else if(k==="⌫")C.monto=C.monto.slice(0,-1);else if(C.monto.length<6&&!(C.monto===""&&k==="0"))C.monto+=k;phoneUI()});
-    $("go").onclick=()=>{C.paso=1;phoneUI()};
+    $("go").onclick=()=>{C.paso=1;C.idem=(crypto.randomUUID?crypto.randomUUID():Date.now()+"-"+Math.random());phoneUI()};
   }else if(C.paso===1){
     P.innerHTML=top+`<div class="amount">${esc(D.moneda)} ${C.monto}</div><div class="tap">Acerque la manilla</div>
     <form id="f-leer" class="form"><div><label for="lee">Simular lectura NFC: código</label><input id="lee" class="mono" placeholder="000001" autocomplete="off"></div>
-    <button class="primary" type="submit">Leer manilla</button></form><button class="btn" id="back" type="button">Cancelar</button>`;
+    <button class="primary" type="submit" id="leer-btn">Leer manilla</button></form><button class="btn" id="back" type="button">Cancelar</button>`;
     $("back").onclick=()=>{C.paso=0;phoneUI()};
-    $("f-leer").onsubmit=e=>{e.preventDefault();cobrar(norm($("lee").value))};
+    $("f-leer").onsubmit=e=>{e.preventDefault();$("leer-btn").disabled=true;cobrar(norm($("lee").value))};
   }
 }
-function cobrar(k){
-  const m=D.manillas[k],monto=+C.monto;let h;
-  if(!m) h=`<div class="result bad"><b>Manilla no reconocida</b>#${esc(k)}</div>`;
-  else if(m.est!=="Activa") h=`<div class="result bad"><b>Rechazado</b>Manilla #${k} ${m.est.toLowerCase()}</div>`;
-  else if(m.saldo<monto) h=`<div class="result bad"><b>Saldo insuficiente</b>Saldo ${money(m.saldo)} · Consumo ${money(monto)}</div>`;
-  else{const ant=m.saldo;m.saldo=r2(m.saldo-monto);mov("Cobro",k,-monto,C.punto);save();
-    h=`<div class="result ok"><b>✓ Pago aprobado</b><table style="margin-top:8px"><tr><td>Manilla</td><td class="num mono">#${k}</td></tr><tr><td>Saldo anterior</td><td class="num">${money(ant)}</td></tr><tr><td>Consumo</td><td class="num">${money(monto)}</td></tr><tr><td><strong>Saldo nuevo</strong></td><td class="num"><strong>${money(m.saldo)}</strong></td></tr></table></div>`;
-    toast(`Pago aprobado · <b>${money(monto)}</b> en ${esc(C.punto)}`);}
+async function cobrar(k){
+  const monto=+C.monto;let h;
+  try{
+    const r=await api("POST","cobros",{cod:k,monto,punto:C.punto,idem:C.idem});
+    h=`<div class="result ok"><b>✓ Pago aprobado</b><table style="margin-top:8px"><tr><td>Manilla</td><td class="num mono">#${esc(r.cod)}</td></tr><tr><td>Saldo anterior</td><td class="num">${money(r.antes)}</td></tr><tr><td>Consumo</td><td class="num">${money(monto)}</td></tr><tr><td><strong>Saldo nuevo</strong></td><td class="num"><strong>${money(r.saldo)}</strong></td></tr></table></div>`;
+    toast(`Pago aprobado · <b>${money(monto)}</b> en ${esc(C.punto)}`);
+  }catch(e){h=`<div class="result bad"><b>Rechazado</b>${esc(e.message)}</div>`}
   C.paso=2;
   $("phone").innerHTML=`<div class="top"><span>${esc(yo().nombre)}</span><span>${esc(C.punto)}</span></div>`+h+`<button class="primary" id="nuevo">Nuevo cobro</button>`;
   $("nuevo").onclick=()=>{C.paso=0;C.monto="";phoneUI()};
+  try{await cargar()}catch(e){}
   renderAll();
 }
 
@@ -501,18 +513,15 @@ function renderCierre(k){
   $("ci-pol").innerHTML=pol.map(([k2,l])=>`<span class="pill ${D.pol[k2]?"p-ok":"p-mute"}">${l}${D.pol[k2]?"":" (desactivado)"}</span>`).join("");
   if(!k) return;
   const m=D.manillas[k];
-  if(!m||m.est!=="Activa"){$("ci-res").innerHTML=`<div class="msg err" style="margin-top:12px">${m?`La manilla #${k} está ${m.est.toLowerCase()}.`:"Esa manilla no está registrada."}</div>`;return}
+  if(!m||m.est!=="Activa"){$("ci-res").innerHTML=`<div class="msg err" style="margin-top:12px">${m?`La manilla #${esc(k)} está ${m.est.toLowerCase()}.`:"Esa manilla no está registrada."}</div>`;return}
   const btn=[];
-  if(D.pol.devolver&&m.saldo>0) btn.push(`<button class="primary" data-a="dev">Devolver ${money(m.saldo)} y liberar</button>`);
-  if(D.pol.mantener) btn.push(`<button class="btn" data-a="man">Mantener saldo</button>`);
-  if(D.pol.cerrar) btn.push(`<button class="btn danger" data-a="cer">Cerrar manilla</button>`);
-  $("ci-res").innerHTML=`<table style="margin-top:12px"><tr><td>Manilla</td><td class="num mono">#${k}</td></tr><tr><td>Cliente</td><td class="num">${esc(m.cli||"—")}</td></tr><tr><td>Saldo restante</td><td class="num"><strong>${money(m.saldo)}</strong></td></tr></table><div class="confirm">${btn.join("")||'<span class="sub" style="margin:0">No hay opciones habilitadas en Configuración.</span>'}</div>`;
-  $("ci-res").querySelectorAll("[data-a]").forEach(b=>b.onclick=()=>{
-    const a=b.dataset.a;let t="";
-    if(a==="dev"){mov("Devolución",k,-m.saldo);Object.assign(m,{est:"Disponible",cli:"",tipo:"",saldo:0});t="Saldo devuelto. La manilla quedó disponible."}
-    if(a==="man"){t="Saldo guardado para la próxima visita."}
-    if(a==="cer"){m.est="Cerrada";t=`Manilla #${k} cerrada.`+(m.saldo>0?` Conserva ${money(m.saldo)} de saldo.`:"")}
-    save();renderAll();$("ci-res").innerHTML=`<div class="msg" style="margin-top:12px">✓ ${t}</div>`;toast(t);
+  if(D.pol.devolver&&m.saldo>0) btn.push(`<button class="primary" data-a="devolver">Devolver ${money(m.saldo)} y liberar</button>`);
+  if(D.pol.mantener) btn.push(`<button class="btn" data-a="mantener">Mantener saldo</button>`);
+  if(D.pol.cerrar) btn.push(`<button class="btn danger" data-a="cerrar">Cerrar manilla</button>`);
+  $("ci-res").innerHTML=`<table style="margin-top:12px"><tr><td>Manilla</td><td class="num mono">#${esc(k)}</td></tr><tr><td>Cliente</td><td class="num">${esc(m.cli||"—")}</td></tr><tr><td>Saldo restante</td><td class="num"><strong>${money(m.saldo)}</strong></td></tr></table><div class="confirm">${btn.join("")||'<span class="sub" style="margin:0">No hay opciones habilitadas en Configuración.</span>'}</div><div id="ci-msg"></div>`;
+  $("ci-res").querySelectorAll("[data-a]").forEach(b=>b.onclick=async()=>{
+    const r=await accion(()=>api("POST",`cierre/${encodeURIComponent(k)}`,{accion:b.dataset.a}),{el:"ci-msg",ok:r=>"✓ "+esc(r.mensaje)});
+    if(r){$("ci-res").innerHTML=`<div class="msg" style="margin-top:12px">✓ ${esc(r.mensaje)}</div>`;toast(esc(r.mensaje))}
   });
 }
 
@@ -525,30 +534,32 @@ function renderReportes(){
   const L=D.movs.filter(m=>(!f||m.f===f)&&(!p||m.punto===p)&&(!o||m.op===o)&&(!t||m.tipo===t)).slice().reverse();
   const sum=tp=>L.filter(m=>m.tipo===tp).reduce((a,m)=>a+Math.abs(m.monto),0);
   $("r-kpis").innerHTML=[["Movimientos",L.length],["Recargas",money(sum("Recarga"))],["Cobros",money(sum("Cobro"))],["Devoluciones",money(sum("Devolución"))]].map(([a,b])=>`<div class="kpi"><span>${a}</span><b>${b}</b></div>`).join("");
-  $("t-movs").innerHTML=`<tr><th>Fecha y hora</th><th>Tipo</th><th>Manilla</th><th>Punto</th><th>Operador</th><th class="num">Monto</th></tr>`+(L.length?L.slice(0,300).map(m=>`<tr><td>${new Date(m.t).toLocaleString("es-BO",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})}</td><td>${m.tipo}${m.met?" · "+esc(m.met):""}</td><td class="mono">#${m.cod}</td><td>${esc(m.punto)}</td><td>${esc(m.op)}</td><td class="num ${m.monto>0?"plus":"minus"}">${m.monto>0?"+ ":"− "}${money(Math.abs(m.monto))}</td></tr>`).join(""):emptyRow(6,"Sin movimientos","Las recargas, cobros y devoluciones aparecerán aquí."));
+  $("t-movs").innerHTML=`<tr><th>Fecha y hora</th><th>Tipo</th><th>Manilla</th><th>Punto</th><th>Operador</th><th class="num">Monto</th></tr>`+(L.length?L.slice(0,300).map(m=>`<tr><td>${new Date(m.t).toLocaleString("es-BO",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})}</td><td>${m.tipo}${m.met?" · "+esc(m.met):""}</td><td class="mono">#${esc(m.cod)}</td><td>${esc(m.punto)}</td><td>${esc(m.op)}</td><td class="num ${m.monto>0?"plus":"minus"}">${m.monto>0?"+ ":"− "}${money(Math.abs(m.monto))}</td></tr>`).join(""):emptyRow(6,"Sin movimientos","Las recargas, cobros y devoluciones aparecerán aquí."));
 }
 ["r-fecha","r-punto","r-op","r-tipo"].forEach(i=>$(i).onchange=renderReportes);
 
 /* configuración */
-function listForm(form,input,arr,label){$(form).onsubmit=e=>{e.preventDefault();const v=$(input).value.trim();if(!v)return;if(D[arr].includes(v)){toast("Ya existe");return}D[arr].push(v);$(input).value="";save();renderAll();toast(label+" agregado")}}
+function listForm(form,input,ruta,label){$(form).onsubmit=async e=>{e.preventDefault();const v=$(input).value.trim();if(!v)return;
+  const r=await accion(()=>api("POST",ruta,{nombre:v}),{ok:label+" agregado"});if(r)$(input).value=""}}
 listForm("f-punto","pt-nom","puntos","Punto");listForm("f-tipo","tp-nom","tipos","Tipo");listForm("f-met","mt-nom","metodos","Método");
-$("f-user").onsubmit=e=>{e.preventDefault();const n=$("us-nom").value.trim();if(!n)return;D.usuarios.push({id:"u"+Date.now(),nombre:n,rol:$("us-rol").value});$("us-nom").value="";save();renderSesion();renderAll();toast("Usuario agregado")};
-function chips(id,arr){$(id).innerHTML=D[arr].length?D[arr].map((v,i)=>`<span class="pill p-mute">${esc(v)} <button class="btn sm" data-del="${i}" aria-label="Quitar ${esc(v)}">×</button></span>`).join(""):`<span class="sub" style="margin:0">Ninguno todavía.</span>`;
-  $(id).querySelectorAll("[data-del]").forEach(b=>b.onclick=()=>{D[arr].splice(+b.dataset.del,1);save();renderAll()})}
+$("f-user").onsubmit=async e=>{e.preventDefault();const n=$("us-nom").value.trim();if(!n)return;
+  const r=await accion(()=>api("POST","usuarios",{nombre:n,rol:$("us-rol").value}),{ok:"Usuario agregado"});if(r){$("us-nom").value="";renderSesion()}};
+function chips(id,arr,ruta){$(id).innerHTML=D[arr].length?D[arr].map(v=>`<span class="pill p-mute">${esc(v)} <button class="btn sm" data-del="${esc(v)}" aria-label="Quitar ${esc(v)}">×</button></span>`).join(""):`<span class="sub" style="margin:0">Ninguno todavía.</span>`;
+  $(id).querySelectorAll("[data-del]").forEach(b=>b.onclick=()=>accion(()=>api("DELETE",`${ruta}/${encodeURIComponent(b.dataset.del)}`)))}
 function renderConfig(){
-  $("t-pt").innerHTML=`<tr><th>Punto</th><th class="num">Ventas</th><th></th></tr>`+(D.puntos.length?D.puntos.map((p,i)=>`<tr><td>${esc(p)}</td><td class="num">${money(D.movs.filter(m=>m.tipo==="Cobro"&&m.punto===p).reduce((a,m)=>a-m.monto,0))}</td><td><button class="btn sm danger" data-dp="${i}">Quitar</button></td></tr>`).join(""):emptyRow(3,"Sin puntos de consumo","Ej.: Barra 1, Comidas, Tienda."));
-  $("t-pt").querySelectorAll("[data-dp]").forEach(b=>b.onclick=()=>{D.puntos.splice(+b.dataset.dp,1);save();renderAll()});
-  $("t-us").innerHTML=`<tr><th>Nombre</th><th>Perfil</th><th></th></tr>`+D.usuarios.map(u=>`<tr><td>${esc(u.nombre)}</td><td>${ROL[u.rol]}</td><td>${u.id==="u1"?"":`<button class="btn sm danger" data-du="${u.id}">Quitar</button>`}</td></tr>`).join("");
-  $("t-us").querySelectorAll("[data-du]").forEach(b=>b.onclick=()=>{D.usuarios=D.usuarios.filter(u=>u.id!==b.dataset.du);if(!D.usuarios.some(u=>u.id===D.sesion))D.sesion="u1";save();renderSesion();renderAll()});
-  chips("l-tipos","tipos");chips("l-mets","metodos");
-  $("cf-mon").value=D.moneda;
+  $("t-pt").innerHTML=`<tr><th>Punto</th><th class="num">Ventas</th><th></th></tr>`+(D.puntos.length?D.puntos.map(p=>`<tr><td>${esc(p)}</td><td class="num">${money(D.movs.filter(m=>m.tipo==="Cobro"&&m.punto===p).reduce((a,m)=>a-m.monto,0))}</td><td><button class="btn sm danger" data-dp="${esc(p)}">Quitar</button></td></tr>`).join(""):emptyRow(3,"Sin puntos de consumo","Ej.: Barra 1, Comidas, Tienda."));
+  $("t-pt").querySelectorAll("[data-dp]").forEach(b=>b.onclick=()=>accion(()=>api("DELETE",`puntos/${encodeURIComponent(b.dataset.dp)}`)));
+  $("t-us").innerHTML=`<tr><th>Nombre</th><th>Perfil</th><th></th></tr>`+D.usuarios.map(u=>`<tr><td>${esc(u.nombre)}</td><td>${ROL[u.rol]}</td><td>${u.id==="u1"?"":`<button class="btn sm danger" data-du="${esc(u.id)}">Quitar</button>`}</td></tr>`).join("");
+  $("t-us").querySelectorAll("[data-du]").forEach(b=>b.onclick=async()=>{await accion(()=>api("DELETE",`usuarios/${encodeURIComponent(b.dataset.du)}`));renderSesion()});
+  chips("l-tipos","tipos","tipos");chips("l-mets","metodos","metodos");
+  if(document.activeElement!==$("cf-mon")) $("cf-mon").value=D.moneda;
   $("cf-pol").innerHTML=[["devolver","Devolver saldo"],["mantener","Mantener saldo"],["cerrar","Cerrar manilla"]].map(([k,l])=>`<label style="display:flex;gap:6px;align-items:center;margin:0 12px 0 0;color:var(--fg);font-size:.9rem"><input type="checkbox" id="pol-${k}" style="width:auto" ${D.pol[k]?"checked":""}>${l}</label>`).join("");
-  ["devolver","mantener","cerrar"].forEach(k=>$("pol-"+k).onchange=e=>{D.pol[k]=e.target.checked;save();renderCierre()});
+  ["devolver","mantener","cerrar"].forEach(k=>$("pol-"+k).onchange=e=>accion(()=>api("PUT","config",{pol:{[k]:e.target.checked}})));
 }
-$("cf-mon").onchange=e=>{D.moneda=e.target.value.trim()||"Bs";save();renderAll()};
+$("cf-mon").onchange=e=>accion(()=>api("PUT","config",{moneda:e.target.value.trim()||"Bs"}));
 $("reset").onclick=()=>{$("reset-c").innerHTML=`<div class="confirm"><span>¿Borrar manillas, movimientos y configuración? No se puede deshacer.</span><button class="btn danger" id="rs-y">Sí, borrar</button><button class="btn" id="rs-n">Cancelar</button></div>`;
   $("rs-n").onclick=()=>$("reset-c").innerHTML="";
-  $("rs-y").onclick=()=>{D=blank();save();$("reset-c").innerHTML="";C={paso:0,punto:"",monto:""};renderSesion();renderAll();toast("Datos borrados")}};
+  $("rs-y").onclick=async()=>{const r=await accion(()=>api("POST","reset"),{ok:"Datos borrados"});$("reset-c").innerHTML="";if(r){C={paso:0,punto:"",monto:""};renderSesion()}}};
 
 const PERM=[
   ["Ver resumen y control de caja",["admin","supervisor","contador"]],
@@ -565,5 +576,14 @@ function renderPerm(){
     PERM.map(([a,rs])=>`<tr><td>${a}</td>${R.map(r=>`<td style="text-align:center">${rs.includes(r)?'<span class="pill p-ok">Sí</span>':'<span style="color:var(--muted)">—</span>'}</td>`).join("")}</tr>`).join("");
 }
 function renderAll(){renderPerm();renderInicio();renderManillas();renderRecargas();renderReportes();renderConfig();renderCierre();if(C.paso===0)phoneUI()}
-renderSesion();renderAll();
+
+/* arranque */
+(async()=>{
+  try{await cargar()}catch(e){
+    document.querySelector(".wrap").insertAdjacentHTML("afterbegin",`<div class="msg err" style="margin-bottom:16px">${esc(e.message)}</div>`);
+  }
+  renderSesion();renderAll();
+  // Mantener los datos al día cuando otros usuarios operan (cada 10 s, solo si la pestaña está visible).
+  setInterval(()=>{if(!document.hidden&&C.paso!==1&&!document.activeElement?.matches?.("input,select"))refrescar()},10000);
+})();
 </script>
