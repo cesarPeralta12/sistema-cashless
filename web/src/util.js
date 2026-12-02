@@ -22,6 +22,9 @@ export const PANTALLAS = [
 ];
 export const pantallasDe = (rol) => PANTALLAS.filter((p) => p.roles.includes(rol));
 
+// Desde cuántas unidades un producto se marca con stock bajo.
+export const STOCK_BAJO = 5;
+
 export const PERM = [
   ['Ver resumen y control de caja', ['admin', 'supervisor', 'contador']],
   ['Registrar y activar manillas', ['admin', 'caja', 'supervisor']],

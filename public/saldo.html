@@ -28,6 +28,12 @@ button:disabled{opacity:.5}
 .res.err{color:var(--bad);background:color-mix(in srgb,var(--bad) 8%,transparent);border-color:color-mix(in srgb,var(--bad) 30%,transparent)}
 .pill{display:inline-block;padding:2px 10px;border-radius:6px;font-size:.78rem;font-weight:600;background:color-mix(in srgb,var(--ok) 12%,transparent);color:var(--ok)}
 .pill.b{background:color-mix(in srgb,var(--bad) 12%,transparent);color:var(--bad)}
+.movs{margin-top:16px;text-align:left}
+.movs h2{font-family:var(--display);font-size:.9rem;margin:0 0 8px}
+.mv{display:flex;justify-content:space-between;gap:12px;padding:9px 0;border-top:1px solid var(--line);font-size:.86rem}
+.mv small{display:block}
+.mv b{white-space:nowrap;font-variant-numeric:tabular-nums}
+.mv b.mas{color:var(--ok)}
 .foot{margin-top:18px;text-align:center;font-size:.8rem;color:var(--muted)}
 .foot a{color:var(--accent)}
 </style>
@@ -48,12 +54,20 @@ button:disabled{opacity:.5}
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const q=new URLSearchParams(location.search).get("c");
+const num=n=>Math.abs(+n).toLocaleString("es-BO",{minimumFractionDigits:2,maximumFractionDigits:2});
+const cuando=t=>new Date(t).toLocaleString("es-BO",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"});
+function movs(j){
+  if(!j.movs||!j.movs.length)return"";
+  return '<div class="movs"><h2>Últimos movimientos</h2>'+j.movs.map(m=>{
+    const tit=m.tipo==="Recarga"?"Recarga":m.tipo==="Anulación"?"Cobro anulado · "+esc(m.punto):esc(m.punto);
+    return `<div class="mv"><div>${tit}<small>${m.detalle?esc(m.detalle)+" · ":""}${cuando(m.t)}</small></div><b class="${m.monto>0?"mas":""}">${m.monto>0?"+":"−"} ${esc(j.moneda)} ${num(m.monto)}</b></div>`}).join("")+"</div>";
+}
 $("f").onsubmit=async e=>{e.preventDefault();$("b").disabled=true;
   try{
     const r=await fetch("api/saldo/"+encodeURIComponent($("cod").value.trim()));
     const j=await r.json();
     if(!r.ok) throw new Error(j.error||"No se pudo consultar.");
-    $("r").innerHTML=`<div class="res"><small>Manilla #${esc(j.cod)}</small><div class="s">${esc(j.moneda)} ${(+j.saldo).toLocaleString("es-BO",{maximumFractionDigits:2})}</div><span class="pill ${j.estado==="Activa"?"":"b"}">${esc(j.estado)}</span>${j.estado==="Bloqueada"?'<p style="margin:10px 0 0;font-size:.85rem">Tu manilla está bloqueada. Acércate a caja.</p>':""}</div>`;
+    $("r").innerHTML=`<div class="res"><small>Manilla #${esc(j.cod)}</small><div class="s">${esc(j.moneda)} ${(+j.saldo).toLocaleString("es-BO",{maximumFractionDigits:2})}</div><span class="pill ${j.estado==="Activa"?"":"b"}">${esc(j.estado)}</span>${j.estado==="Bloqueada"?'<p style="margin:10px 0 0;font-size:.85rem">Tu manilla está bloqueada. Acércate a caja.</p>':""}</div>`+movs(j);
   }catch(x){$("r").innerHTML=`<div class="res err">${esc(x.message)}</div>`}
   $("b").disabled=false};
 if(q){$("cod").value=q;$("f").requestSubmit()}

@@ -1,8 +1,9 @@
 import { Link } from 'react-router-dom';
-import { Activity, ArrowDownCircle, ArrowUpCircle, BarChart3, CheckCircle2, Clock, CreditCard, PiggyBank, Scale, Trophy } from 'lucide-react';
+import { Activity, ArrowDownCircle, ArrowUpCircle, BarChart3, CheckCircle2, Clock, CreditCard, PackageX, PiggyBank, Scale, Trophy } from 'lucide-react';
+import EventoBar from '../Evento.jsx';
 import { useApp } from '../store.jsx';
 import { Head, Kpi, Panel, Vacio } from '../ui.jsx';
-import { r2 } from '../util.js';
+import { STOCK_BAJO, r2 } from '../util.js';
 
 export default function Inicio() {
   const { D, yo, money } = useApp();
@@ -27,12 +28,22 @@ export default function Inicio() {
   const act = H.map((v, i) => (v > 0 ? i : -1)).filter((i) => i >= 0);
   const desde = act.length ? Math.max(0, Math.min(...act) - 1) : 8, hasta = act.length ? Math.min(23, Math.max(...act) + 1) : 20;
   const mh = Math.max(1, ...H);
+  const bajos = D.productos.filter((x) => x.stock != null && x.stock <= STOCK_BAJO).sort((a, b) => a.stock - b.stock);
 
   return (
     <>
       <Head titulo={saludo} sub={hoy.charAt(0).toUpperCase() + hoy.slice(1)}>
         {['admin', 'supervisor', 'contador'].includes(yo.rol) && <a className="btn" href="/jornada.html" target="_blank" rel="noreferrer"><BarChart3 />Cierre de jornada</a>}
       </Head>
+
+      <EventoBar />
+
+      {bajos.length > 0 && (
+        <Panel titulo={`Stock bajo · ${bajos.length} producto${bajos.length === 1 ? '' : 's'}`} icono={PackageX} sub="Repón o ajusta el stock en Configuración → Puntos y productos." className="stock-alerta">
+          <div className="chips">{bajos.map((x) => <span key={x.id} className={'pill ' + (x.stock === 0 ? 'bad' : 'warn')}>{x.nombre} · {x.punto} · {x.stock === 0 ? 'agotado' : 'quedan ' + x.stock}</span>)}</div>
+        </Panel>
+      )}
+      {bajos.length > 0 && <div style={{ height: 16 }} />}
 
       {yo.rol === 'admin' && hechos < 4 && (
         <Panel titulo="Configuración inicial" sub={`${hechos} de 4 pasos completados`} className="" >

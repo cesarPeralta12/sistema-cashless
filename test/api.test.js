@@ -10,7 +10,7 @@ let pool, server, base;
 const cookies = {};
 before(async () => {
   pool = crearPool(process.env.DATABASE_URL);
-  await pool.query('DROP TABLE IF EXISTS auditoria, productos, sesiones, turnos, movimientos, manillas, puntos, tipos, metodos, usuarios, config CASCADE');
+  await pool.query('DROP TABLE IF EXISTS auditoria, productos, eventos, sesiones, turnos, movimientos, manillas, puntos, tipos, metodos, usuarios, config CASCADE');
   await prepararBase(pool);
   server = crearApp(pool).listen(0);
   base = `http://127.0.0.1:${server.address().port}/api/`;
@@ -387,6 +387,64 @@ test('el perfil Punto de consumo no recibe clientes ni movimientos ajenos', asyn
   assert.ok(body.puntos.length > 0 && body.productos.length > 0); // lo necesario para cobrar
   // y puede seguir cobrando
   assert.equal((await api('POST', 'cobros', { cod: '950', punto: 'Kiosco', monto: 1 }, 'u4')).status, 201);
+});
+
+test('eventos: los movimientos quedan asociados al evento abierto', async () => {
+  assert.equal((await api('POST', 'eventos', { nombre: 'Noche 1' }, 'u3')).status, 403); // caja no abre eventos
+  assert.equal((await api('POST', 'eventos', { nombre: 'Noche 1' }, 'u2')).status, 201);
+  assert.equal((await api('POST', 'eventos', { nombre: 'Otra' })).status, 409); // uno a la vez
+  await api('POST', 'puntos', { nombre: 'Barra Ev' });
+  await api('POST', 'manillas/registrar', { desde: 970, cantidad: 1 });
+  await api('POST', 'manillas/970/activar', {});
+  await api('POST', 'recargas', { cod: '970', monto: 40, metodo: 'Efectivo' });
+  await api('POST', 'cobros', { cod: '970', punto: 'Barra Ev', monto: 15 });
+  const est = await api('GET', 'estado');
+  assert.equal(est.body.evento.nombre, 'Noche 1');
+  assert.equal((await api('POST', 'eventos/cerrar')).status, 200);
+  await api('POST', 'cobros', { cod: '970', punto: 'Barra Ev', monto: 5 }); // fuera del evento
+  const L = (await api('GET', 'eventos')).body;
+  const ev = L.find((e) => e.nombre === 'Noche 1');
+  assert.ok(ev.fin);
+  assert.equal(ev.rec, 40);
+  assert.equal(ev.ventas, 15);
+  assert.equal(ev.nCobros, 1);
+  const mv = (await api('GET', 'movimientos?evento=' + ev.id)).body;
+  assert.equal(mv.total, 2);
+});
+
+test('stock: se descuenta al cobrar, bloquea al agotarse y vuelve al anular', async () => {
+  await api('POST', 'puntos', { nombre: 'Barra St' });
+  assert.equal((await api('POST', 'productos', { punto: 'Barra St', nombre: 'Lata', precio: 10, stock: 'x' })).status, 400);
+  await api('POST', 'productos', { punto: 'Barra St', nombre: 'Lata', precio: 10, stock: 3 });
+  await api('POST', 'productos', { punto: 'Barra St', nombre: 'Agua', precio: 5 });
+  const prods = (await api('GET', 'estado')).body.productos.filter((p) => p.punto === 'Barra St');
+  const lata = prods.find((p) => p.nombre === 'Lata'), agua = prods.find((p) => p.nombre === 'Agua');
+  assert.equal(lata.stock, 3);
+  assert.equal(agua.stock, null);
+  await api('POST', 'manillas/registrar', { desde: 980, cantidad: 1 });
+  await api('POST', 'manillas/980/activar', {});
+  await api('POST', 'recargas', { cod: '980', monto: 200, metodo: 'Efectivo' });
+  const c1 = await api('POST', 'cobros', { cod: '980', punto: 'Barra St', items: [{ id: lata.id, cant: 2 }, { id: agua.id, cant: 4 }] });
+  assert.equal(c1.status, 201, JSON.stringify(c1.body));
+  const sin = await api('POST', 'cobros', { cod: '980', punto: 'Barra St', items: [{ id: lata.id, cant: 2 }] });
+  assert.equal(sin.status, 409);
+  assert.match(sin.body.error, /Lata \(quedan 1\)/);
+  const saldo = (await api('GET', 'manillas/980')).body.saldo;
+  assert.equal(saldo, 200 - 40); // el cobro rechazado no tocó el saldo
+  assert.equal((await api('POST', `movimientos/${c1.body.id}/anular`, { motivo: 'prueba' })).status, 200);
+  assert.equal((await api('GET', 'estado')).body.productos.find((p) => p.id === lata.id).stock, 3);
+  assert.equal((await api('PUT', `productos/${lata.id}`, { stock: '' })).status, 200);
+  assert.equal((await api('GET', 'estado')).body.productos.find((p) => p.id === lata.id).stock, null);
+});
+
+test('la consulta pública de saldo muestra los últimos consumos sin datos personales', async () => {
+  const r = await (await fetch(base + 'saldo/980')).json();
+  assert.equal(r.saldo, 200);
+  assert.ok(r.movs.length >= 3);
+  const cobro = r.movs.find((m) => m.tipo === 'Cobro');
+  assert.equal(cobro.punto, 'Barra St');
+  assert.match(cobro.detalle, /2 × Lata/);
+  assert.ok(r.movs.every((m) => !('op' in m) && !('cli' in m)));
 });
 
 test('borrar todos los datos vuelve la marca a la de fábrica', async () => {

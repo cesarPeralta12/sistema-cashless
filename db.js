@@ -117,6 +117,31 @@ ALTER TABLE tipos ADD COLUMN IF NOT EXISTS restringido BOOLEAN NOT NULL DEFAULT 
 ALTER TABLE productos ADD COLUMN IF NOT EXISTS restringido BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS movimientos_cod_t ON movimientos (cod, t);
 
+-- Eventos (jornadas): cada movimiento queda asociado al evento abierto en ese momento.
+CREATE TABLE IF NOT EXISTS eventos (
+  id      BIGSERIAL PRIMARY KEY,
+  nombre  TEXT NOT NULL,
+  inicio  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  fin     TIMESTAMPTZ,
+  abrio   TEXT NOT NULL,
+  cerro   TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS eventos_uno_abierto ON eventos ((true)) WHERE fin IS NULL;
+ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS evento_id BIGINT REFERENCES eventos(id);
+CREATE INDEX IF NOT EXISTS movimientos_evento ON movimientos (evento_id);
+CREATE OR REPLACE FUNCTION movimiento_evento() RETURNS trigger AS $f$
+BEGIN
+  IF NEW.evento_id IS NULL THEN
+    SELECT id INTO NEW.evento_id FROM eventos WHERE fin IS NULL;
+  END IF;
+  RETURN NEW;
+END $f$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS movimientos_evento ON movimientos;
+CREATE TRIGGER movimientos_evento BEFORE INSERT ON movimientos FOR EACH ROW EXECUTE FUNCTION movimiento_evento();
+
+-- Stock por producto (NULL = sin control de stock)
+ALTER TABLE productos ADD COLUMN IF NOT EXISTS stock INT CHECK (stock >= 0);
+
 CREATE TABLE IF NOT EXISTS sesiones (
   token_hash TEXT PRIMARY KEY,
   usuario_id TEXT NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,

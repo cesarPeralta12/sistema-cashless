@@ -5,7 +5,7 @@ import { fmtNum } from './util.js';
 const Ctx = createContext(null);
 export const useApp = () => useContext(Ctx);
 
-const VACIO = { puntos: [], usuarios: [], tipos: [], tiposInfo: [], metodos: [], manillas: {}, movs: [], productos: [], turnos: [], moneda: 'Bs', pol: { devolver: true, mantener: true, cerrar: true }, resumen: null, miTurno: null, marca: null, limCobro: 0 };
+const VACIO = { puntos: [], usuarios: [], tipos: [], tiposInfo: [], metodos: [], manillas: {}, movs: [], productos: [], turnos: [], moneda: 'Bs', pol: { devolver: true, mantener: true, cerrar: true }, resumen: null, miTurno: null, marca: null, limCobro: 0, evento: null };
 
 // Aplica nombre, color y logo del cliente a toda la pantalla.
 export function aplicarMarca(m) {

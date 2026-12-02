@@ -4,7 +4,7 @@ import { post } from '../api.js';
 import { useApp } from '../store.jsx';
 import { Head, Vacio } from '../ui.jsx';
 import { useComprobante } from '../modales.jsx';
-import { fmtNum, norm, r2, uid } from '../util.js';
+import { STOCK_BAJO, fmtNum, norm, r2, uid } from '../util.js';
 
 const PUEDE_QR = typeof window !== 'undefined' && 'BarcodeDetector' in window && !!navigator.mediaDevices?.getUserMedia;
 const codigoDeQR = (txt) => { try { const c = new URL(txt).searchParams.get('c'); if (c) return norm(c); } catch { /* texto simple */ } return norm(txt); };
@@ -93,8 +93,10 @@ export default function Cobro() {
                 </select></div>
               {conProd && <div className="prods">
                 {lista.map((x) => (
-                  <button key={x.id} type="button" className={items[x.id] ? 'on' : ''} onClick={() => setItems((it) => ({ ...it, [x.id]: (it[x.id] || 0) + 1 }))}>
+                  <button key={x.id} type="button" className={items[x.id] ? 'on' : ''} disabled={x.stock != null && (items[x.id] || 0) >= x.stock}
+                    onClick={() => setItems((it) => ({ ...it, [x.id]: (it[x.id] || 0) + 1 }))}>
                     {x.nombre}{x.restringido && <span className="tag-r" title="Restringido">R</span>}<small>{money(x.precio)}</small>
+                    {x.stock != null && <small className={'stk' + (x.stock === 0 ? ' agotado' : x.stock <= STOCK_BAJO ? ' bajo' : '')}>{x.stock === 0 ? 'Agotado' : 'Quedan ' + x.stock}</small>}
                     {items[x.id] > 0 && <span className="q">{items[x.id]}</span>}
                   </button>
                 ))}

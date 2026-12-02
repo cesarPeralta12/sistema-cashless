@@ -18,6 +18,7 @@ const PERMISOS = {
   configurar:   ['admin'],
   anular:       ['admin', 'supervisor'],
   turno:        ['admin', 'caja'],
+  eventos:      ['admin', 'supervisor'],
 };
 // Una recarga cuenta como efectivo en el turno si su método contiene "efectivo".
 const ES_EFECTIVO = "met ILIKE '%efectivo%'";
@@ -173,7 +174,8 @@ function crearApp(pool) {
       pool.query('SELECT cod, est, cli, tipo, saldo FROM manillas ORDER BY cod'),
       pool.query('SELECT id, t, tipo, cod, monto, punto, op, met, anula, motivo, turno_id, detalle FROM movimientos ORDER BY id DESC LIMIT 2000'),
     ]);
-    const pr = await pool.query('SELECT id, punto, nombre, precio, restringido FROM productos ORDER BY punto, creado, id');
+    const pr = await pool.query('SELECT id, punto, nombre, precio, restringido, stock FROM productos ORDER BY punto, creado, id');
+    const ev = await pool.query('SELECT * FROM eventos WHERE fin IS NULL');
     const tu = await pool.query('SELECT * FROM turnos ORDER BY id DESC LIMIT 100');
     const yo = await usuario(req);
     const mio = await pool.query('SELECT * FROM turnos WHERE usuario_id = $1 AND cerrado IS NULL', [yo.id]);
@@ -194,7 +196,8 @@ function crearApp(pool) {
       metodos: mt.rows.map((r) => r.nombre),
       manillas,
       movs: movs.reverse().map((m) => ({ ...m, id: Number(m.id), anula: m.anula ? Number(m.anula) : null, turno_id: m.turno_id ? Number(m.turno_id) : null, t: new Date(m.t).getTime(), monto: aUnidades(m.monto) })),
-      productos: pr.rows.map((p) => ({ id: Number(p.id), punto: p.punto, nombre: p.nombre, precio: aUnidades(p.precio), restringido: p.restringido })),
+      productos: pr.rows.map((p) => ({ id: Number(p.id), punto: p.punto, nombre: p.nombre, precio: aUnidades(p.precio), restringido: p.restringido, stock: p.stock })),
+      evento: ev.rows[0] ? fmtEvento(ev.rows[0]) : null,
       resumen,
       turnos: solo ? [] : tu.rows.map(fmtTurno),
       miTurno: mio.rows[0] ? await resumenTurno(pool, mio.rows[0]) : null,
@@ -236,6 +239,7 @@ function crearApp(pool) {
     const f = String(req.query.fecha || '');
     if (/^\d{4}-\d{2}-\d{2}$/.test(f)) { p.push(f, zona); cond.push(`m.t >= ($1::date::timestamp AT TIME ZONE $2) AND m.t < (($1::date + 1)::timestamp AT TIME ZONE $2)`); }
     for (const k of ['punto', 'op', 'tipo']) if (req.query[k]) { p.push(String(req.query[k])); cond.push(`m.${k} = $${p.length}`); }
+    if (/^\d+$/.test(String(req.query.evento || ''))) { p.push(Number(req.query.evento)); cond.push(`m.evento_id = $${p.length}`); }
     const where = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
     const sum = (await pool.query(`SELECT tipo, COUNT(*) AS n, SUM(ABS(monto)) AS total FROM movimientos m ${where} GROUP BY tipo`, p)).rows;
     const L = (await pool.query(`SELECT m.id, m.t, m.tipo, m.cod, m.monto, m.punto, m.op, m.met, m.motivo, m.anula,
@@ -247,6 +251,40 @@ function crearApp(pool) {
       total: sum.reduce((a, x) => a + Number(x.n), 0), sumas,
       movs: L.map((m) => ({ ...m, id: Number(m.id), anula: m.anula ? Number(m.anula) : null, t: new Date(m.t).getTime(), monto: aUnidades(m.monto) })),
     });
+  }));
+
+  // ---------- eventos ----------
+  function fmtEvento(e) {
+    return { id: Number(e.id), nombre: e.nombre, inicio: new Date(e.inicio).getTime(), fin: e.fin ? new Date(e.fin).getTime() : null, abrio: e.abrio, cerro: e.cerro };
+  }
+  // Lista de eventos con sus totales (ventas netas = cobros − anulaciones).
+  app.get('/api/eventos', puede('reportes'), h(async (_req, res) => {
+    const { rows } = await pool.query(`SELECT e.*,
+        COALESCE(SUM(m.monto) FILTER (WHERE m.tipo='Recarga'),0) AS rec,
+        COALESCE(-SUM(m.monto) FILTER (WHERE m.tipo IN ('Cobro','Anulación')),0) AS ventas,
+        COALESCE(-SUM(m.monto) FILTER (WHERE m.tipo='Devolución'),0) AS dev,
+        COUNT(m.id) FILTER (WHERE m.tipo='Cobro') AS n_cobros,
+        COUNT(DISTINCT m.cod) AS manillas
+      FROM eventos e LEFT JOIN movimientos m ON m.evento_id = e.id
+      GROUP BY e.id ORDER BY e.id DESC LIMIT 200`);
+    res.json(rows.map((e) => ({ ...fmtEvento(e), rec: aUnidades(e.rec), ventas: aUnidades(e.ventas), dev: aUnidades(e.dev), nCobros: Number(e.n_cobros), manillas: Number(e.manillas) })));
+  }));
+  app.post('/api/eventos', puede('eventos'), h(async (req, res) => {
+    const nombre = texto(req.body.nombre, 'El nombre del evento', 60);
+    try {
+      await pool.query('INSERT INTO eventos (nombre, abrio) VALUES ($1, $2)', [nombre, req.u.nombre]);
+    } catch (e) {
+      if (e.code === '23505') throw new Fallo(409, 'Ya hay un evento abierto. Ciérralo antes de abrir otro.');
+      throw e;
+    }
+    await auditar(req.u.nombre, 'Abrió evento', nombre);
+    res.status(201).json({ ok: true });
+  }));
+  app.post('/api/eventos/cerrar', puede('eventos'), h(async (req, res) => {
+    const r = await pool.query('UPDATE eventos SET fin = now(), cerro = $1 WHERE fin IS NULL RETURNING nombre', [req.u.nombre]);
+    if (!r.rowCount) throw new Fallo(409, 'No hay ningún evento abierto.');
+    await auditar(req.u.nombre, 'Cerró evento', r.rows[0].nombre);
+    res.json({ ok: true });
   }));
 
   // ---------- turnos de caja ----------
@@ -332,6 +370,8 @@ function crearApp(pool) {
       const u = await c.query('UPDATE manillas SET saldo = saldo + $2 WHERE cod = $1 RETURNING saldo', [m.cod, monto]);
       await c.query("INSERT INTO movimientos (tipo,cod,monto,punto,op,anula,motivo) VALUES ('Anulación',$1,$2,$3,$4,$5,$6)",
         [m.cod, monto, m.punto, req.u.nombre, id, motivo]);
+      // Lo vendido vuelve al stock (si el producto sigue existiendo y controla stock).
+      for (const d of m.detalle || []) await c.query('UPDATE productos SET stock = stock + $2 WHERE id = $1 AND stock IS NOT NULL', [d.id, d.cant]);
       await auditar(req.u.nombre, 'Anuló un cobro', `Cobro N.º ${id} de ${aUnidades(monto)} · manilla #${m.cod} · ${m.punto} · motivo: ${motivo}`, c);
       return { cod: m.cod, devuelto: aUnidades(monto), saldo: aUnidades(u.rows[0].saldo) };
     });
@@ -468,7 +508,7 @@ function crearApp(pool) {
 
   app.post('/api/reset', puede('configurar'), h(async (req, res) => {
     await tx(async (c) => {
-      await c.query('TRUNCATE movimientos, manillas, productos, puntos, tipos, metodos, turnos RESTART IDENTITY');
+      await c.query('TRUNCATE movimientos, eventos, manillas, productos, puntos, tipos, metodos, turnos RESTART IDENTITY');
       await c.query("DELETE FROM usuarios WHERE id NOT IN ('u1','u2','u3','u4','u5')");
       await c.query(`UPDATE config SET moneda='Bs', pol_devolver=TRUE, pol_mantener=TRUE, pol_cerrar=TRUE, lim_cobro=0,
         marca_nombre=DEFAULT, marca_lema=DEFAULT, marca_color=DEFAULT, marca_logo=NULL WHERE id = 1`);
@@ -635,6 +675,14 @@ function crearApp(pool) {
         const gastado = Number(g.rows[0].g), queda = Number(tp.tope_diario) - gastado;
         if (monto > queda) throw new Fallo(409, `Supera el tope diario de ${aUnidades(tp.tope_diario)} para clientes ${m.tipo}. Hoy le queda ${aUnidades(Math.max(0, queda))}.`);
       }
+      // Stock: se bloquean los productos y se descuenta lo vendido (sin stock definido = sin control).
+      if (detalle) {
+        const st = await c.query('SELECT id, nombre, stock FROM productos WHERE id = ANY($1::bigint[]) ORDER BY id FOR UPDATE', [detalle.map((d) => d.id)]);
+        const cant = (id) => detalle.find((d) => d.id === Number(id)).cant;
+        const sin = st.rows.filter((p) => p.stock != null && p.stock < cant(p.id));
+        if (sin.length) throw new Fallo(409, 'Sin stock suficiente: ' + sin.map((p) => `${p.nombre} (quedan ${p.stock})`).join(', ') + '.');
+        for (const p of st.rows) if (p.stock != null) await c.query('UPDATE productos SET stock = stock - $2 WHERE id = $1', [p.id, cant(p.id)]);
+      }
       const u = await c.query('UPDATE manillas SET saldo = saldo - $2 WHERE cod=$1 RETURNING saldo', [cod, monto]);
       const ins = await c.query("INSERT INTO movimientos (tipo,cod,monto,punto,op,idem,detalle) VALUES ('Cobro',$1,$2,$3,$4,$5,$6) RETURNING id, t", [cod, -monto, punto, req.u.nombre, idem, detalle ? JSON.stringify(detalle) : null]);
       return { id: Number(ins.rows[0].id), t: new Date(ins.rows[0].t).getTime(), monto: aUnidades(monto), detalle, antes: aUnidades(m.saldo), saldo: aUnidades(u.rows[0].saldo) };
@@ -671,13 +719,21 @@ function crearApp(pool) {
   }));
 
   // ---------- productos ----------
+  // Stock: vacío = sin control; si no, un entero entre 0 y 1.000.000.
+  function leerStock(x) {
+    if (x === undefined || x === null || x === '') return null;
+    const n = Number(x);
+    if (!Number.isInteger(n) || n < 0 || n > 1000000) throw new Fallo(400, 'El stock debe ser un número entero (o vacío para no controlarlo).');
+    return n;
+  }
   app.post('/api/productos', puede('configurar'), h(async (req, res) => {
     const punto = texto(req.body.punto, 'El punto de venta', 40);
     const nombre = texto(req.body.nombre, 'El nombre del producto', 40);
     const precio = aCentavos(req.body.precio);
+    const stock = leerStock(req.body.stock);
     const ok = await pool.query('SELECT 1 FROM puntos WHERE nombre = $1', [punto]);
     if (!ok.rowCount) throw new Fallo(400, 'Ese punto de venta no existe.');
-    const r = await pool.query('INSERT INTO productos (punto, nombre, precio, restringido) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING', [punto, nombre, precio, !!req.body.restringido]);
+    const r = await pool.query('INSERT INTO productos (punto, nombre, precio, restringido, stock) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING', [punto, nombre, precio, !!req.body.restringido, stock]);
     if (!r.rowCount) throw new Fallo(409, 'Ese producto ya existe en este punto.');
     await auditar(req.u.nombre, 'Creó producto', `${punto} · ${nombre} · ${aUnidades(precio)}`);
     res.status(201).json({ ok: true });
@@ -691,7 +747,9 @@ function crearApp(pool) {
     const precio = req.body.precio === undefined ? Number(p.precio) : aCentavos(req.body.precio);
     try {
       const restr = req.body.restringido === undefined ? p.restringido : !!req.body.restringido;
-      await pool.query('UPDATE productos SET nombre = $2, precio = $3, restringido = $4 WHERE id = $1', [id, nombre, precio, restr]);
+      const stock = req.body.stock === undefined ? p.stock : leerStock(req.body.stock);
+      await pool.query('UPDATE productos SET nombre = $2, precio = $3, restringido = $4, stock = $5 WHERE id = $1', [id, nombre, precio, restr, stock]);
+      if (stock !== p.stock) await auditar(req.u.nombre, 'Cambió stock', `${p.punto} · ${nombre}: ${p.stock ?? 'sin control'} → ${stock ?? 'sin control'}`);
     } catch (e) {
       if (e.code === '23505') throw new Fallo(409, 'Ya existe otro producto con ese nombre en este punto.');
       throw e;
@@ -717,7 +775,14 @@ function crearApp(pool) {
     const cod = normCod(req.params.cod);
     const { rows } = await pool.query('SELECT m.est, m.saldo, c.moneda FROM manillas m, config c WHERE m.cod = $1 AND c.id = 1', [cod]);
     if (!rows[0] || rows[0].est === 'Disponible') throw new Fallo(404, 'No encontramos una manilla activa con ese código.');
-    res.json({ cod, estado: rows[0].est, saldo: aUnidades(rows[0].saldo), moneda: rows[0].moneda });
+    // Últimos movimientos, sin nombre de cliente ni de operador.
+    const mv = await pool.query(`SELECT t, tipo, monto, punto, detalle FROM movimientos WHERE cod = $1 AND tipo IN ('Recarga','Cobro','Anulación','Devolución')
+      AND t >= COALESCE((SELECT MAX(t) FROM movimientos WHERE cod = $1 AND tipo = 'Devolución'), '-infinity') ORDER BY id DESC LIMIT 10`, [cod]);
+    res.json({
+      cod, estado: rows[0].est, saldo: aUnidades(rows[0].saldo), moneda: rows[0].moneda,
+      movs: mv.rows.filter((m) => m.tipo !== 'Devolución').map((m) => ({ t: new Date(m.t).getTime(), tipo: m.tipo, monto: aUnidades(m.monto), punto: m.tipo === 'Recarga' ? null : m.punto,
+        detalle: (m.detalle || []).map((d) => `${d.cant} × ${d.nombre}`).join(', ') || null })),
+    });
   }));
 
   // ---------- cierre de jornada ----------
@@ -780,6 +845,7 @@ function crearApp(pool) {
       manillas: await q('SELECT * FROM manillas ORDER BY cod'),
       movimientos: await q('SELECT * FROM movimientos ORDER BY id'),
       turnos: await q('SELECT * FROM turnos ORDER BY id'),
+      eventos: await q('SELECT * FROM eventos ORDER BY id'),
       auditoria: await q('SELECT * FROM auditoria ORDER BY id'),
     };
     await auditar(req.u.nombre, 'Descargó un respaldo', `${datos.manillas.length} manillas, ${datos.movimientos.length} movimientos`);

@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import { FileDown, Printer, ShieldCheck } from 'lucide-react';
+import { CalendarRange, FileDown, Printer, ShieldCheck } from 'lucide-react';
 import { get, post } from '../api.js';
 import { useApp } from '../store.jsx';
 import { FilaVacia, Head } from '../ui.jsx';
 import { CodLink, Confirmar } from '../modales.jsx';
 import { fechaHora } from '../util.js';
 
-function Movimientos() {
+function Movimientos({ filtro }) {
   const { D, yo, money, accion, setModal, toast } = useApp();
-  const [f, setF] = useState({ fecha: '', punto: '', op: '', tipo: '' });
+  const [f, setF] = useState({ fecha: '', punto: '', op: '', tipo: '', evento: '', ...filtro });
+  const [evs, setEvs] = useState([]);
+  useEffect(() => { get('eventos').then(setEvs).catch(() => {}); }, []);
   const [R, setR] = useState(null);
   const n = useRef(0);
   const firma = D.resumen?.n; // vuelve a consultar cuando hay movimientos nuevos
@@ -50,6 +52,7 @@ function Movimientos() {
     <>
       <div className="panel" style={{ marginBottom: 16 }}>
         <div className="row">
+          {evs.length > 0 && <div><label htmlFor="r-e">Evento</label><select id="r-e" value={f.evento} onChange={set('evento')}><option value="">Todos</option>{evs.map((e) => <option key={e.id} value={e.id}>{e.nombre}{e.fin ? '' : ' (abierto)'}</option>)}</select></div>}
           <div><label htmlFor="r-f">Fecha</label><input id="r-f" type="date" value={f.fecha} onChange={set('fecha')} /></div>
           <div><label htmlFor="r-p">Punto</label><select id="r-p" value={f.punto} onChange={set('punto')}><option value="">Todos</option>{(D.resumen?.puntosMov || []).map((x) => <option key={x}>{x}</option>)}</select></div>
           <div><label htmlFor="r-o">Operador</label><select id="r-o" value={f.op} onChange={set('op')}><option value="">Todos</option>{(D.resumen?.ops || []).map((x) => <option key={x}>{x}</option>)}</select></div>
@@ -113,6 +116,35 @@ function Turnos() {
   );
 }
 
+function Eventos({ verMovs }) {
+  const { money, D } = useApp();
+  const [L, setL] = useState(null);
+  const firma = D.resumen?.n;
+  useEffect(() => { get('eventos').then(setL).catch(() => setL([])); }, [firma, D.evento?.id]);
+  return (
+    <section className="panel flush">
+      <div className="ph"><h3><CalendarRange size={17} style={{ verticalAlign: -3, marginRight: 6 }} />Eventos</h3><span className="muted">Abre y cierra eventos desde Inicio</span></div>
+      <div className="tbl">
+        <table>
+          <thead><tr><th>Evento</th><th>Inicio</th><th>Cierre</th><th className="num">Manillas</th><th className="num">Recargas</th><th className="num">Ventas netas</th><th className="num">Cobros</th><th className="num">Devoluciones</th><th /></tr></thead>
+          <tbody>
+            {!L ? <FilaVacia cols={9} titulo="Cargando…" /> : L.length ? L.map((e) => (
+              <tr key={e.id}>
+                <td><strong>{e.nombre}</strong></td><td>{fechaHora(e.inicio)}</td>
+                <td>{e.fin ? fechaHora(e.fin) : <span className="pill ok">Abierto</span>}</td>
+                <td className="num">{e.manillas.toLocaleString('es-BO')}</td>
+                <td className="num">{money(e.rec)}</td><td className="num"><strong>{money(e.ventas)}</strong></td>
+                <td className="num">{e.nCobros.toLocaleString('es-BO')}</td><td className="num">{money(e.dev)}</td>
+                <td><button className="btn sm" onClick={() => verMovs(e.id)}>Ver movimientos</button></td>
+              </tr>
+            )) : <FilaVacia cols={9} titulo="Sin eventos todavía" texto="Un administrador o supervisor abre el evento desde Inicio; todo lo que se mueve queda asociado a él." />}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
 function Auditoria() {
   const [L, setL] = useState(null);
   useEffect(() => { get('auditoria').then(setL).catch(() => setL([])); }, []);
@@ -133,17 +165,19 @@ function Auditoria() {
   );
 }
 
-const TABS = [['mov', 'Movimientos', Movimientos], ['turnos', 'Turnos de caja', Turnos], ['aud', 'Auditoría', Auditoria]];
+const TABS = [['mov', 'Movimientos', Movimientos], ['ev', 'Eventos', Eventos], ['turnos', 'Turnos de caja', Turnos], ['aud', 'Auditoría', Auditoria]];
 export default function Reportes() {
   const [t, setT] = useState('mov');
+  const [filtro, setFiltro] = useState(null);
   const P = TABS.find((x) => x[0] === t)[2];
+  const verMovs = (id) => { setFiltro({ evento: String(id) }); setT('mov'); };
   return (
     <>
-      <Head titulo="Reportes" sub="Movimientos, turnos de caja y auditoría. Todo calculado sobre el historial completo." />
+      <Head titulo="Reportes" sub="Movimientos, eventos, turnos de caja y auditoría. Todo calculado sobre el historial completo." />
       <div className="subnav" role="tablist">
-        {TABS.map(([k, l]) => <button key={k} role="tab" aria-selected={t === k} onClick={() => setT(k)}>{l}</button>)}
+        {TABS.map(([k, l]) => <button key={k} role="tab" aria-selected={t === k} onClick={() => { setFiltro(null); setT(k); }}>{l}</button>)}
       </div>
-      <P />
+      <P key={JSON.stringify(filtro)} filtro={filtro} verMovs={verMovs} />
     </>
   );
 }

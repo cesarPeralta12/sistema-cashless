@@ -4,7 +4,7 @@ import { del, get, post, put } from '../api.js';
 import { useApp } from '../store.jsx';
 import { Clave, FilaVacia, Icono, Msg, Panel, useMsg, Head } from '../ui.jsx';
 import { Confirmar } from '../modales.jsx';
-import { PERM, PIN_ROLES, ROL, ROLES } from '../util.js';
+import { PERM, PIN_ROLES, ROL, ROLES, STOCK_BAJO } from '../util.js';
 
 const enc = encodeURIComponent;
 
@@ -13,7 +13,7 @@ function Puntos() {
   const { D, money, accion, setModal } = useApp();
   const [nom, setNom] = useState('');
   const [pt, setPt] = useState('');
-  const [pn, setPn] = useState(''), [pp, setPp] = useState(''), [pr, setPr] = useState(false);
+  const [pn, setPn] = useState(''), [pp, setPp] = useState(''), [pr, setPr] = useState(false), [ps, setPs] = useState('');
   const [m, , correr] = useMsg();
   const sel = D.puntos.includes(pt) ? pt : D.puntos[0] || '';
   const L = D.productos.filter((x) => x.punto === sel);
@@ -57,25 +57,27 @@ function Puntos() {
         </div>
         <form className="row" style={{ padding: '0 20px 14px' }} onSubmit={async (e) => {
           e.preventDefault();
-          if (await correr(() => post('productos', { punto: sel, nombre: pn, precio: pp, restringido: pr }), '✓ Producto agregado')) { setPn(''); setPp(''); setPr(false); }
+          if (await correr(() => post('productos', { punto: sel, nombre: pn, precio: pp, restringido: pr, stock: ps }), '✓ Producto agregado')) { setPn(''); setPp(''); setPr(false); setPs(''); }
         }}>
           <div><label htmlFor="pr-n">Producto</label><input id="pr-n" value={pn} onChange={(e) => setPn(e.target.value)} placeholder="Cerveza" /></div>
           <div style={{ flex: '0 1 110px' }}><label htmlFor="pr-p">Precio</label><input id="pr-p" type="number" min="0.01" step="0.01" value={pp} onChange={(e) => setPp(e.target.value)} /></div>
+          <div style={{ flex: '0 1 100px' }}><label htmlFor="pr-s">Stock</label><input id="pr-s" type="number" min="0" step="1" value={ps} onChange={(e) => setPs(e.target.value)} placeholder="Sin control" /></div>
           <label className="chk" style={{ marginBottom: 11 }}><input type="checkbox" checked={pr} onChange={(e) => setPr(e.target.checked)} />Restringido</label>
           <button className="btn primary" disabled={!sel}><Plus />Agregar</button>
         </form>
         {m && <div style={{ padding: '0 20px 12px' }}><Msg m={m} /></div>}
         <div className="tbl"><table>
-          <thead><tr><th>Producto de {sel || '—'}</th><th className="num">Precio</th><th /></tr></thead>
+          <thead><tr><th>Producto de {sel || '—'}</th><th className="num">Precio</th><th className="num">Stock</th><th /></tr></thead>
           <tbody>
             {L.length ? L.map((x) => (
               <tr key={x.id}>
                 <td>{x.nombre} {x.restringido && <span className="pill bad">Restringido</span>}</td>
                 <td className="num">{money(x.precio)}</td>
+                <td className="num">{x.stock == null ? <span className="muted">—</span> : <span className={'pill ' + (x.stock === 0 ? 'bad' : x.stock <= STOCK_BAJO ? 'warn' : 'ok')}>{x.stock === 0 ? 'Agotado' : x.stock.toLocaleString('es-BO')}</span>}</td>
                 <td><div className="acts"><button className="btn sm" onClick={() => editar(x)}><Pencil />Editar</button>
                   <button className="btn sm danger" aria-label={'Quitar ' + x.nombre} onClick={() => accion(() => del(`productos/${x.id}`), { ok: 'Producto quitado' }).catch(() => {})}><Trash2 /></button></div></td>
               </tr>
-            )) : <FilaVacia cols={3} titulo={sel ? 'Sin productos en ' + sel : 'Sin productos'} texto="Con productos, el cobro se hace tocando el producto en lugar de escribir el monto." />}
+            )) : <FilaVacia cols={4} titulo={sel ? 'Sin productos en ' + sel : 'Sin productos'} texto="Con productos, el cobro se hace tocando el producto en lugar de escribir el monto." />}
           </tbody>
         </table></div>
       </section>
@@ -85,11 +87,11 @@ function Puntos() {
 
 function EditarProducto({ x }) {
   const { accion, setModal } = useApp();
-  const [n, setN] = useState(x.nombre), [p, setP] = useState(String(x.precio)), [r, setR] = useState(x.restringido);
+  const [n, setN] = useState(x.nombre), [p, setP] = useState(String(x.precio)), [r, setR] = useState(x.restringido), [s, setS] = useState(x.stock == null ? '' : String(x.stock));
   const [err, setErr] = useState('');
   const guardar = async (e) => {
     e.preventDefault();
-    try { await accion(() => put(`productos/${x.id}`, { nombre: n, precio: p, restringido: r }), { ok: 'Producto actualizado', silencio: true }); setModal(null); }
+    try { await accion(() => put(`productos/${x.id}`, { nombre: n, precio: p, restringido: r, stock: s }), { ok: 'Producto actualizado', silencio: true }); setModal(null); }
     catch (z) { setErr(z.message); }
   };
   return (
@@ -98,6 +100,8 @@ function EditarProducto({ x }) {
       <div className="body form">
         <div><label htmlFor="ep-n">Nombre</label><input id="ep-n" value={n} onChange={(e) => setN(e.target.value)} autoFocus /></div>
         <div><label htmlFor="ep-p">Precio</label><input id="ep-p" type="number" min="0.01" step="0.01" value={p} onChange={(e) => setP(e.target.value)} /></div>
+        <div><label htmlFor="ep-s">Stock disponible</label><input id="ep-s" type="number" min="0" step="1" value={s} onChange={(e) => setS(e.target.value)} placeholder="Vacío = sin control de stock" />
+          <small className="muted">Se descuenta con cada cobro y vuelve si el cobro se anula.</small></div>
         <label className="chk"><input type="checkbox" checked={r} onChange={(e) => setR(e.target.checked)} />Restringido (no se vende a tipos de cliente con restricción)</label>
         {err && <div className="msg err">{err}</div>}
       </div>
