@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cierre de jornada</title>
+<link rel="icon" href="icono.svg" type="image/svg+xml">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@600;800&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{--ink:#111827;--fg:#141a2a;--muted:#5c667d;--line:#e1e6ef;--soft:#f6f8fb;--brand:#2457d6;--ok:#14804a;--bad:#c8352b;
+  --display:"Manrope",system-ui,sans-serif;--body:"IBM Plex Sans",system-ui,sans-serif;--mono:"IBM Plex Mono",ui-monospace,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:#e9edf3;color:var(--fg);font-family:var(--body);line-height:1.45}
+.bar{position:sticky;top:0;z-index:2;background:var(--ink);color:#e6ebf5;padding:12px 16px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+.bar b{font-family:var(--display)}
+.bar .acts{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.bar input{font:inherit;padding:8px 10px;border-radius:8px;border:1px solid #2a3552;background:#1b2540;color:#fff;color-scheme:dark}
+.bar button{font:inherit;font-weight:600;border:0;border-radius:8px;padding:9px 16px;background:#fff;color:var(--ink);cursor:pointer}
+.bar button.p{background:var(--brand);color:#fff}
+.hoja{max-width:210mm;margin:18px auto;background:#fff;padding:14mm 13mm;box-shadow:0 10px 40px -20px rgba(0,0,0,.4)}
+.cab{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;border-bottom:3px solid var(--brand);padding-bottom:12px;margin-bottom:16px}
+.marca{display:flex;gap:12px;align-items:center}
+.marca .lg{width:46px;height:46px;border-radius:10px;background:var(--brand);display:grid;place-items:center;overflow:hidden;flex:0 0 46px}
+.marca .lg img{width:100%;height:100%;object-fit:contain;background:#fff}
+.marca .lg svg{width:24px;height:24px}
+h1{font-family:var(--display);font-size:1.35rem;margin:0}
+.cab small,.muted{color:var(--muted);font-size:.82rem}
+.cab .der{text-align:right}
+.cab .der b{font-family:var(--display);font-size:1.05rem;display:block}
+.kp{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:16px}
+.kp div{border:1px solid var(--line);border-radius:8px;padding:9px 11px;background:var(--soft)}
+.kp span{display:block;font-size:.72rem;color:var(--muted)}
+.kp b{font-family:var(--display);font-size:1.12rem;font-variant-numeric:tabular-nums;white-space:nowrap}
+.kp em{display:block;font-style:normal;font-size:.72rem;color:var(--muted)}
+h2{font-family:var(--display);font-size:.8rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:18px 0 6px}
+.dos{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+table{width:100%;border-collapse:collapse;font-size:.84rem}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}
+th{font-size:.72rem;color:var(--muted);font-weight:600}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+tfoot td{font-weight:700;border-top:2px solid var(--fg);border-bottom:0}
+.vac{color:var(--muted);font-size:.84rem;padding:6px 0}
+.cuadre{border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:.88rem}
+.cuadre div{display:flex;justify-content:space-between;padding:3px 0}
+.ok{color:var(--ok);font-weight:700}.bad{color:var(--bad);font-weight:700}
+.firmas{display:grid;grid-template-columns:1fr 1fr 1fr;gap:24px;margin-top:40px}
+.firmas div{border-top:1px solid var(--fg);padding-top:6px;text-align:center;font-size:.8rem;color:var(--muted)}
+.pie{margin-top:20px;font-size:.72rem;color:var(--muted);display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.err{max-width:520px;margin:40px auto;padding:16px;background:#fff;border-radius:10px;color:var(--bad)}
+@media (max-width:640px){.kp{grid-template-columns:1fr 1fr}.dos{grid-template-columns:1fr}.hoja{padding:16px;margin:0}}
+@media print{body{background:#fff}.bar{display:none}.hoja{box-shadow:none;margin:0;max-width:none;padding:0}@page{size:A4;margin:12mm}h2{break-after:avoid}table{break-inside:auto}tr{break-inside:avoid}}
+</style>
+</head>
+<body>
+<div class="bar"><b>Cierre de jornada</b><div class="acts"><label for="f" class="muted" style="color:#94a0b8">Fecha</label><input type="date" id="f"><button type="button" id="ver">Ver</button><button type="button" class="p" id="imp">Imprimir o guardar PDF</button></div></div>
+<div id="out"></div>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const ICONO='<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"><path d="M7 8.5a5 5 0 0 1 0 7"/><path d="M10.5 6a9 9 0 0 1 0 12"/><path d="M14 3.5a13 13 0 0 1 0 17"/></svg>';
+let MON="Bs";
+const money=n=>esc(MON)+" "+(+n).toLocaleString("es-BO",{minimumFractionDigits:2,maximumFractionDigits:2});
+const hora=t=>new Date(t).toLocaleTimeString("es-BO",{hour:"2-digit",minute:"2-digit"});
+function tabla(L,col,vacio){
+  if(!L.length)return `<div class="vac">${vacio}</div>`;
+  const tn=L.reduce((a,x)=>a+x.n,0),tt=L.reduce((a,x)=>a+x.total,0);
+  return `<table><thead><tr><th>${col}</th><th class="n">Cant.</th><th class="n">Total</th></tr></thead><tbody>${L.map(x=>`<tr><td>${esc(x.nombre)}</td><td class="n">${x.n}</td><td class="n">${money(x.total)}</td></tr>`).join("")}</tbody><tfoot><tr><td>Total</td><td class="n">${tn}</td><td class="n">${money(tt)}</td></tr></tfoot></table>`;
+}
+async function ver(){
+  const f=$("f").value;
+  let j;
+  try{
+    const r=await fetch("api/jornada"+(f?"?fecha="+f:""),{credentials:"same-origin"});
+    j=await r.json();
+    if(r.status===401)throw new Error("Inicia sesión en el sistema y vuelve a abrir esta página.");
+    if(!r.ok)throw new Error(j.error||"No se pudo generar el cierre.");
+  }catch(e){$("out").innerHTML=`<div class="err">${esc(e.message)}</div>`;return}
+  MON=j.moneda;$("f").value=j.fecha;
+  const m=j.marca,T=j.totales;
+  document.documentElement.style.setProperty("--brand",m.color||"#2457d6");
+  document.title="Cierre de jornada "+j.fecha+" · "+m.nombre;
+  const dia=new Date(j.fecha+"T12:00:00").toLocaleDateString("es-BO",{weekday:"long",day:"numeric",month:"long",year:"numeric"});
+  const neto=T.cobros;
+  $("out").innerHTML=`<div class="hoja">
+  <div class="cab"><div class="marca"><div class="lg">${m.logo?`<img alt="" src="${esc(m.logo)}">`:ICONO}</div><div><h1>${esc(m.nombre)}</h1><small>${esc(m.lema||"")}</small></div></div>
+    <div class="der"><b>Cierre de jornada</b><span class="muted">${esc(dia)}</span></div></div>
+  <div class="kp">
+    <div><span>Ventas (cobros netos)</span><b>${money(neto)}</b><em>${T.nCobros} cobros</em></div>
+    <div><span>Recargas recibidas</span><b>${money(T.recargas)}</b><em>${T.nRecargas} recargas</em></div>
+    <div><span>Ticket promedio</span><b>${money(T.ticket)}</b><em>${T.manillasUsadas} manillas usadas</em></div>
+    <div><span>Saldo en manillas (ahora)</span><b>${money(T.saldoPendiente)}</b><em>${T.manillasActivas} manillas activas</em></div>
+  </div>
+  <div class="dos">
+    <div><h2>Ventas por punto de consumo</h2>${tabla(j.porPunto,"Punto","Sin ventas este día.")}</div>
+    <div><h2>Recargas por método de pago</h2>${tabla(j.porMetodo,"Método","Sin recargas este día.")}</div>
+    <div><h2>Recargas por cajero</h2>${tabla(j.porCajero,"Cajero","Sin recargas este día.")}</div>
+    <div><h2>Ventas por operador</h2>${tabla(j.porVendedor,"Operador","Sin ventas este día.")}</div>
+  </div>
+  <h2>Resumen de dinero del día</h2>
+  <div class="cuadre">
+    <div><span>Recargas recibidas</span><span>${money(T.recargas)}</span></div>
+    <div><span>Ventas cobradas (ya descontadas las anulaciones)</span><span>${money(T.cobros)}</span></div>
+    <div><span>Anulaciones (${T.nAnulaciones})</span><span>${money(T.anulaciones)}</span></div>
+    <div><span>Saldo devuelto a clientes (${T.nDevoluciones})</span><span>${money(T.devoluciones)}</span></div>
+  </div>
+  <h2>Turnos de caja</h2>
+  ${j.turnos.length?`<table><thead><tr><th>Cajero</th><th>Apertura</th><th>Cierre</th><th class="n">Esperado</th><th class="n">Contado</th><th class="n">Diferencia</th></tr></thead><tbody>${j.turnos.map(t=>`<tr><td>${esc(t.usuario)}</td><td>${hora(t.abierto)}</td><td>${t.cerrado?hora(t.cerrado):"Abierto"}</td><td class="n">${t.esperado==null?"—":money(t.esperado)}</td><td class="n">${t.declarado==null?"—":money(t.declarado)}</td><td class="n">${t.diferencia==null?"—":`<span class="${t.diferencia===0?"ok":"bad"}">${t.diferencia===0?"Cuadra":t.diferencia>0?"Sobra "+money(t.diferencia):"Falta "+money(-t.diferencia)}</span>`}</td></tr>`).join("")}</tbody></table>`:`<div class="vac">No se abrieron turnos de caja este día.</div>`}
+  <h2>Productos más vendidos</h2>
+  ${tabla(j.productos,"Producto","Sin ventas por producto este día.")}
+  <h2>Anulaciones</h2>
+  ${j.anulaciones.length?`<table><thead><tr><th>Hora</th><th>Manilla</th><th>Punto</th><th>Autorizó</th><th>Motivo</th><th class="n">Monto</th></tr></thead><tbody>${j.anulaciones.map(a=>`<tr><td>${hora(a.t)}</td><td>#${esc(a.cod)}</td><td>${esc(a.punto)}</td><td>${esc(a.op)}</td><td>${esc(a.motivo)}</td><td class="n">${money(a.monto)}</td></tr>`).join("")}</tbody></table>`:`<div class="vac">Sin anulaciones.</div>`}
+  <div class="firmas"><div>Cajero(s)</div><div>Supervisor</div><div>Administración</div></div>
+  <div class="pie"><span>Generado el ${new Date(j.generado).toLocaleString("es-BO")} · Zona horaria ${esc(j.zona)}</span><span>${esc(m.nombre)}</span></div>
+  </div>`;
+}
+$("ver").onclick=ver;$("f").onchange=ver;
+$("imp").onclick=()=>window.print();
+const q=new URLSearchParams(location.search).get("fecha");if(q)$("f").value=q;
+ver();
+</script>
+</body>
+</html>

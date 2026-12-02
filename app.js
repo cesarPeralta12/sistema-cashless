@@ -3,6 +3,7 @@
 // corre en una transacción y valida estado y saldo en la base de datos.
 const express = require('express');
 const path = require('path');
+const crypto = require('crypto');
 const A = require('./auth');
 
 // Qué perfil puede hacer cada acción (la misma tabla que se ve en Configuración).
@@ -49,7 +50,7 @@ function texto(x, campo, max = 80) {
 function crearApp(pool) {
   const app = express();
   app.set('trust proxy', 1); // detrás del proxy de Coolify: detectar HTTPS para la cookie segura
-  app.use(express.json({ limit: '100kb' }));
+  app.use(express.json({ limit: '400kb' }));
 
   // Transacción con reintento simple.
   async function tx(fn) {
@@ -103,6 +104,24 @@ function crearApp(pool) {
     res.json(rows.map((u) => ({ ...u, pin: A.ROLES_PIN.includes(u.rol) })));
   }));
 
+  // Marca del cliente: pública para la pantalla de ingreso, la consulta de saldo y las etiquetas.
+  // El logo no viaja con los datos: se entrega como dirección propia (api/logo?v=…) que el navegador guarda en caché.
+  const versionLogo = (l) => crypto.createHash('sha1').update(l).digest('hex').slice(0, 12);
+  const marcaDe = (c) => ({ nombre: c.marca_nombre, lema: c.marca_lema, color: c.marca_color, logo: c.marca_logo ? 'api/logo?v=' + versionLogo(c.marca_logo) : null });
+  app.get('/api/marca', h(async (_req, res) => {
+    const { rows } = await pool.query('SELECT * FROM config WHERE id = 1');
+    res.set('Cache-Control', 'no-cache');
+    res.json({ ...marcaDe(rows[0]), moneda: rows[0].moneda });
+  }));
+  app.get('/api/logo', h(async (_req, res) => {
+    const { rows } = await pool.query('SELECT marca_logo FROM config WHERE id = 1');
+    const m = /^data:(image\/[a-z+]+);base64,(.+)$/.exec(rows[0].marca_logo || '');
+    if (!m) throw new Fallo(404, 'Sin logo.');
+    res.set('Cache-Control', 'public, max-age=31536000, immutable');
+    res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'"); // un SVG no puede ejecutar código
+    res.type(m[1]).send(Buffer.from(m[2], 'base64'));
+  }));
+
   // ---------- sesión ----------
   app.post('/api/login', h(async (req, res) => {
     const id = String(req.body.usuario ?? ''), clave = String(req.body.clave ?? '');
@@ -142,35 +161,90 @@ function crearApp(pool) {
   app.get('/api/yo', h(async (req, res) => res.json(await usuario(req))));
 
   app.get('/api/estado', h(async (req, res) => {
-    await usuario(req);
+    // El perfil Punto de consumo solo recibe lo necesario para cobrar: sin clientes, saldos ni movimientos ajenos.
+    const solo = (await usuario(req)).rol === 'punto';
     const [cfg, us, pt, tp, mt, ma, mv] = await Promise.all([
       pool.query('SELECT * FROM config WHERE id = 1'),
       pool.query('SELECT id, nombre, rol, (clave_hash IS NOT NULL) AS activo, (bloqueado_hasta > now()) AS bloqueado FROM usuarios ORDER BY creado, id'),
       pool.query('SELECT nombre FROM puntos ORDER BY creado'),
-      pool.query('SELECT nombre FROM tipos ORDER BY creado'),
+      pool.query('SELECT nombre, tope_diario, restringido FROM tipos ORDER BY creado'),
       pool.query('SELECT nombre FROM metodos ORDER BY creado'),
       pool.query('SELECT cod, est, cli, tipo, saldo FROM manillas ORDER BY cod'),
       pool.query('SELECT id, t, tipo, cod, monto, punto, op, met, anula, motivo, turno_id, detalle FROM movimientos ORDER BY id DESC LIMIT 2000'),
     ]);
-    const pr = await pool.query('SELECT id, punto, nombre, precio FROM productos ORDER BY punto, creado, id');
+    const pr = await pool.query('SELECT id, punto, nombre, precio, restringido FROM productos ORDER BY punto, creado, id');
     const tu = await pool.query('SELECT * FROM turnos ORDER BY id DESC LIMIT 100');
     const yo = await usuario(req);
     const mio = await pool.query('SELECT * FROM turnos WHERE usuario_id = $1 AND cerrado IS NULL', [yo.id]);
     const c = cfg.rows[0];
+    const resumen = solo ? null : await resumenGeneral(c.zona);
     const manillas = {};
-    for (const m of ma.rows) manillas[m.cod] = { ...m, saldo: aUnidades(m.saldo) };
+    if (!solo) for (const m of ma.rows) manillas[m.cod] = { ...m, saldo: aUnidades(m.saldo) };
+    const movs = solo ? mv.rows.filter((m) => m.op === yo.nombre).slice(0, 50) : mv.rows;
     res.json({
       moneda: c.moneda,
+      marca: marcaDe(c),
+      limCobro: aUnidades(c.lim_cobro),
+      tiposInfo: tp.rows.map((r) => ({ nombre: r.nombre, tope: aUnidades(r.tope_diario), restringido: r.restringido })),
       pol: { devolver: c.pol_devolver, mantener: c.pol_mantener, cerrar: c.pol_cerrar },
-      usuarios: us.rows,
+      usuarios: solo ? us.rows.filter((u) => u.id === yo.id) : us.rows,
       puntos: pt.rows.map((r) => r.nombre),
       tipos: tp.rows.map((r) => r.nombre),
       metodos: mt.rows.map((r) => r.nombre),
       manillas,
-      movs: mv.rows.reverse().map((m) => ({ ...m, id: Number(m.id), anula: m.anula ? Number(m.anula) : null, turno_id: m.turno_id ? Number(m.turno_id) : null, t: new Date(m.t).getTime(), monto: aUnidades(m.monto) })),
-      productos: pr.rows.map((p) => ({ id: Number(p.id), punto: p.punto, nombre: p.nombre, precio: aUnidades(p.precio) })),
-      turnos: tu.rows.map(fmtTurno),
+      movs: movs.reverse().map((m) => ({ ...m, id: Number(m.id), anula: m.anula ? Number(m.anula) : null, turno_id: m.turno_id ? Number(m.turno_id) : null, t: new Date(m.t).getTime(), monto: aUnidades(m.monto) })),
+      productos: pr.rows.map((p) => ({ id: Number(p.id), punto: p.punto, nombre: p.nombre, precio: aUnidades(p.precio), restringido: p.restringido })),
+      resumen,
+      turnos: solo ? [] : tu.rows.map(fmtTurno),
       miTurno: mio.rows[0] ? await resumenTurno(pool, mio.rows[0]) : null,
+    });
+  }));
+
+  // Totales sobre TODOS los movimientos (la pantalla solo recibe los últimos 2.000).
+  // Ventas netas = cobros − anulaciones. Las estadísticas excluyen los cobros anulados.
+  async function resumenGeneral(zona) {
+    const tot = (await pool.query(`SELECT
+        COALESCE(SUM(monto) FILTER (WHERE tipo='Recarga'),0) AS rec,
+        COALESCE(-SUM(monto) FILTER (WHERE tipo IN ('Cobro','Anulación')),0) AS cob,
+        COALESCE(-SUM(monto) FILTER (WHERE tipo='Devolución'),0) AS dev,
+        COUNT(*) AS n,
+        (SELECT COALESCE(SUM(saldo),0) FROM manillas) AS saldo
+      FROM movimientos`)).rows[0];
+    const pp = (await pool.query(`SELECT punto, -SUM(monto) AS total FROM movimientos WHERE tipo IN ('Cobro','Anulación') GROUP BY punto HAVING SUM(monto) <> 0 ORDER BY 2 DESC`)).rows;
+    const validos = `tipo='Cobro' AND NOT EXISTS (SELECT 1 FROM movimientos a WHERE a.anula = m.id)`;
+    const hr = (await pool.query(`SELECT EXTRACT(HOUR FROM t AT TIME ZONE $1)::int AS h, -SUM(monto) AS total, COUNT(*) AS n
+      FROM movimientos m WHERE ${validos} AND t >= now() - interval '24 hours' GROUP BY 1`, [zona])).rows;
+    const top = (await pool.query(`SELECT d->>'nombre' AS nombre, SUM((d->>'cant')::int) AS n, SUM((d->>'cant')::int * (d->>'precio')::numeric) AS total
+      FROM movimientos m, jsonb_array_elements(m.detalle) d WHERE ${validos} AND m.detalle IS NOT NULL GROUP BY 1 ORDER BY 3 DESC LIMIT 5`)).rows;
+    const dist = async (col) => (await pool.query(`SELECT DISTINCT ${col} AS v FROM movimientos ORDER BY 1`)).rows.map((x) => x.v);
+    const horas = Array(24).fill(0);
+    for (const x of hr) horas[x.h] = aUnidades(x.total);
+    return {
+      rec: aUnidades(tot.rec), cob: aUnidades(tot.cob), dev: aUnidades(tot.dev), saldo: aUnidades(tot.saldo), n: Number(tot.n),
+      porPunto: pp.map((x) => ({ punto: x.punto, total: aUnidades(x.total) })),
+      horas, nCobros24: hr.reduce((a, x) => a + Number(x.n), 0), total24: aUnidades(hr.reduce((a, x) => a + Number(x.total), 0)),
+      top: top.map((x) => ({ nombre: x.nombre, n: Number(x.n), total: Number(x.total) })),
+      ops: await dist('op'), puntosMov: await dist('punto'),
+    };
+  }
+
+  // Reportes: el filtrado y las sumas se hacen en el servidor sobre todos los movimientos.
+  app.get('/api/movimientos', puede('reportes'), h(async (req, res) => {
+    const zona = (await pool.query('SELECT zona FROM config WHERE id = 1')).rows[0].zona;
+    const cond = [], p = [];
+    const f = String(req.query.fecha || '');
+    if (/^\d{4}-\d{2}-\d{2}$/.test(f)) { p.push(f, zona); cond.push(`m.t >= ($1::date::timestamp AT TIME ZONE $2) AND m.t < (($1::date + 1)::timestamp AT TIME ZONE $2)`); }
+    for (const k of ['punto', 'op', 'tipo']) if (req.query[k]) { p.push(String(req.query[k])); cond.push(`m.${k} = $${p.length}`); }
+    const where = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
+    const sum = (await pool.query(`SELECT tipo, COUNT(*) AS n, SUM(ABS(monto)) AS total FROM movimientos m ${where} GROUP BY tipo`, p)).rows;
+    const L = (await pool.query(`SELECT m.id, m.t, m.tipo, m.cod, m.monto, m.punto, m.op, m.met, m.motivo, m.anula,
+        EXISTS (SELECT 1 FROM movimientos a WHERE a.anula = m.id) AS anulado
+      FROM movimientos m ${where} ORDER BY m.id DESC LIMIT 3000`, p)).rows;
+    const sumas = {};
+    for (const x of sum) sumas[x.tipo] = { n: Number(x.n), total: aUnidades(x.total) };
+    res.json({
+      total: sum.reduce((a, x) => a + Number(x.n), 0), sumas,
+      movs: L.map((m) => ({ ...m, id: Number(m.id), anula: m.anula ? Number(m.anula) : null, t: new Date(m.t).getTime(), monto: aUnidades(m.monto) })),
     });
   }));
 
@@ -278,8 +352,12 @@ function crearApp(pool) {
       const viejo = req.params.nombre;
       if (nuevo === viejo) return res.json({ ok: true });
       try {
-        const r = await pool.query(`UPDATE ${tabla} SET nombre = $2 WHERE nombre = $1`, [viejo, nuevo]);
-        if (!r.rowCount) throw new Fallo(404, 'No encontrado.');
+        await tx(async (c) => {
+          const r = await c.query(`UPDATE ${tabla} SET nombre = $2 WHERE nombre = $1`, [viejo, nuevo]);
+          if (!r.rowCount) throw new Fallo(404, 'No encontrado.');
+          // Las manillas guardan el nombre del tipo: se actualizan para que conserven sus límites.
+          if (tabla === 'tipos') await c.query('UPDATE manillas SET tipo = $2 WHERE tipo = $1', [viejo, nuevo]);
+        });
       } catch (e) {
         if (e.code === '23505') throw new Fallo(409, 'Ya existe otro con ese nombre.');
         throw e;
@@ -293,6 +371,16 @@ function crearApp(pool) {
       res.json({ ok: true });
     }));
   }
+
+  // Reglas por tipo de cliente: tope de gasto diario y restricción de productos (p. ej. menores de edad).
+  app.put('/api/tipos/:nombre/reglas', puede('configurar'), h(async (req, res) => {
+    const tope = req.body.tope === '' || req.body.tope == null || Number(req.body.tope) === 0 ? 0 : aCentavos(req.body.tope);
+    const restringido = !!req.body.restringido;
+    const r = await pool.query('UPDATE tipos SET tope_diario = $2, restringido = $3 WHERE nombre = $1', [req.params.nombre, tope, restringido]);
+    if (!r.rowCount) throw new Fallo(404, 'Tipo de cliente no encontrado.');
+    await auditar(req.u.nombre, 'Cambió reglas de tipo de cliente', `${req.params.nombre} · tope diario: ${tope ? aUnidades(tope) : 'sin límite'} · ${restringido ? 'con' : 'sin'} restricción de productos`);
+    res.json({ ok: true });
+  }));
 
   app.post('/api/usuarios', puede('configurar'), h(async (req, res) => {
     const nombre = texto(req.body.nombre, 'El nombre', 40);
@@ -346,6 +434,26 @@ function crearApp(pool) {
       await pool.query('UPDATE config SET moneda = $1 WHERE id = 1', [m]);
       await auditar(req.u.nombre, 'Cambió la moneda', m);
     }
+    if (b.marca) {
+      const m = b.marca;
+      if (m.nombre !== undefined) await pool.query('UPDATE config SET marca_nombre = $1 WHERE id = 1', [texto(m.nombre, 'El nombre del negocio', 40)]);
+      if (m.lema !== undefined) await pool.query('UPDATE config SET marca_lema = $1 WHERE id = 1', [String(m.lema ?? '').trim().slice(0, 80)]);
+      if (m.color !== undefined) {
+        if (!/^#[0-9a-fA-F]{6}$/.test(String(m.color))) throw new Fallo(400, 'El color no es válido.');
+        await pool.query('UPDATE config SET marca_color = $1 WHERE id = 1', [m.color]);
+      }
+      if (m.logo !== undefined) {
+        const l = m.logo === null || m.logo === '' ? null : String(m.logo);
+        if (l && (!/^data:image\/(png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/.test(l) || l.length > 300000)) throw new Fallo(400, 'El logo debe ser una imagen PNG, JPG, WEBP o SVG de hasta 200 KB.');
+        await pool.query('UPDATE config SET marca_logo = $1 WHERE id = 1', [l]);
+      }
+      await auditar(req.u.nombre, 'Cambió la marca', Object.keys(m).filter((k) => k !== 'logo').map((k) => `${k}: ${m[k]}`).concat(m.logo !== undefined ? ['logo'] : []).join(' · '));
+    }
+    if (b.limCobro !== undefined) {
+      const v = b.limCobro === '' || Number(b.limCobro) === 0 ? 0 : aCentavos(b.limCobro);
+      await pool.query('UPDATE config SET lim_cobro = $1 WHERE id = 1', [v]);
+      await auditar(req.u.nombre, 'Cambió el monto máximo por cobro', v ? String(aUnidades(v)) : 'sin límite');
+    }
     if (b.pol) {
       for (const k of ['devolver', 'mantener', 'cerrar']) {
         if (typeof b.pol[k] === 'boolean') {
@@ -361,7 +469,7 @@ function crearApp(pool) {
     await tx(async (c) => {
       await c.query('TRUNCATE movimientos, manillas, productos, puntos, tipos, metodos, turnos RESTART IDENTITY');
       await c.query("DELETE FROM usuarios WHERE id NOT IN ('u1','u2','u3','u4','u5')");
-      await c.query("UPDATE config SET moneda='Bs', pol_devolver=TRUE, pol_mantener=TRUE, pol_cerrar=TRUE WHERE id = 1");
+      await c.query("UPDATE config SET moneda='Bs', pol_devolver=TRUE, pol_mantener=TRUE, pol_cerrar=TRUE, lim_cobro=0 WHERE id = 1");
       await auditar(req.u.nombre, 'Borró todos los datos', 'Manillas, movimientos, puntos, productos, tipos, métodos y turnos', c);
     });
     res.json({ ok: true });
@@ -477,7 +585,7 @@ function crearApp(pool) {
     const cod = normCod(req.body.cod);
     const punto = texto(req.body.punto, 'El punto de venta', 40);
     // Con productos, el servidor calcula el total con los precios guardados (no confía en el monto enviado).
-    let monto, detalle = null;
+    let monto, detalle = null, restringidos = [];
     if (Array.isArray(req.body.items) && req.body.items.length) {
       const pedidos = new Map();
       for (const it of req.body.items.slice(0, 50)) {
@@ -485,9 +593,10 @@ function crearApp(pool) {
         if (!id || !(cant >= 1) || cant > 999) throw new Fallo(400, 'Cantidad de producto no válida.');
         pedidos.set(id, (pedidos.get(id) || 0) + cant);
       }
-      const { rows } = await pool.query('SELECT id, nombre, precio FROM productos WHERE punto = $1 AND id = ANY($2::bigint[])', [punto, [...pedidos.keys()]]);
+      const { rows } = await pool.query('SELECT id, nombre, precio, restringido FROM productos WHERE punto = $1 AND id = ANY($2::bigint[])', [punto, [...pedidos.keys()]]);
       if (rows.length !== pedidos.size) throw new Fallo(400, 'Algún producto no existe en este punto de venta.');
       detalle = rows.map((p) => ({ id: Number(p.id), nombre: p.nombre, cant: pedidos.get(Number(p.id)), precio: aUnidades(p.precio) }));
+      restringidos = rows.filter((p) => p.restringido).map((p) => p.nombre);
       monto = rows.reduce((a, p) => a + Number(p.precio) * pedidos.get(Number(p.id)), 0);
     } else {
       monto = aCentavos(req.body.monto);
@@ -508,6 +617,22 @@ function crearApp(pool) {
       const m = await manillaPara(c, cod);
       if (m.est !== 'Activa') throw new Fallo(409, `Manilla #${cod} ${m.est.toLowerCase()}.`);
       if (Number(m.saldo) < monto) throw new Fallo(409, `Saldo insuficiente. Saldo: ${aUnidades(m.saldo)}.`);
+      // Límites configurables: monto máximo por cobro, productos restringidos y tope diario por tipo de cliente.
+      const cfg = (await c.query('SELECT lim_cobro, zona FROM config WHERE id = 1')).rows[0];
+      if (Number(cfg.lim_cobro) > 0 && monto > Number(cfg.lim_cobro)) throw new Fallo(409, `Supera el monto máximo por cobro (${aUnidades(cfg.lim_cobro)}).`);
+      const tp = m.tipo ? (await c.query('SELECT tope_diario, restringido FROM tipos WHERE nombre = $1', [m.tipo])).rows[0] : null;
+      if (tp && tp.restringido && restringidos.length) throw new Fallo(409, `Producto no permitido para clientes ${m.tipo}: ${restringidos.join(', ')}.`);
+      // Con monto libre no se sabe qué se compra: si el punto vende productos restringidos, un cliente restringido debe pagar eligiendo productos.
+      if (tp && tp.restringido && !detalle) {
+        const hay = await c.query('SELECT 1 FROM productos WHERE punto = $1 AND restringido LIMIT 1', [punto]);
+        if (hay.rowCount) throw new Fallo(409, `Este punto vende productos restringidos: a clientes ${m.tipo} se les cobra eligiendo los productos, no con monto libre.`);
+      }
+      if (tp && Number(tp.tope_diario) > 0) {
+        const g = await c.query(`SELECT COALESCE(SUM(-monto),0) AS g FROM movimientos WHERE cod = $1 AND tipo IN ('Cobro','Anulación')
+          AND t >= (date_trunc('day', now() AT TIME ZONE $2) AT TIME ZONE $2)`, [cod, cfg.zona]);
+        const gastado = Number(g.rows[0].g), queda = Number(tp.tope_diario) - gastado;
+        if (monto > queda) throw new Fallo(409, `Supera el tope diario de ${aUnidades(tp.tope_diario)} para clientes ${m.tipo}. Hoy le queda ${aUnidades(Math.max(0, queda))}.`);
+      }
       const u = await c.query('UPDATE manillas SET saldo = saldo - $2 WHERE cod=$1 RETURNING saldo', [cod, monto]);
       const ins = await c.query("INSERT INTO movimientos (tipo,cod,monto,punto,op,idem,detalle) VALUES ('Cobro',$1,$2,$3,$4,$5,$6) RETURNING id, t", [cod, -monto, punto, req.u.nombre, idem, detalle ? JSON.stringify(detalle) : null]);
       return { id: Number(ins.rows[0].id), t: new Date(ins.rows[0].t).getTime(), monto: aUnidades(monto), detalle, antes: aUnidades(m.saldo), saldo: aUnidades(u.rows[0].saldo) };
@@ -550,7 +675,7 @@ function crearApp(pool) {
     const precio = aCentavos(req.body.precio);
     const ok = await pool.query('SELECT 1 FROM puntos WHERE nombre = $1', [punto]);
     if (!ok.rowCount) throw new Fallo(400, 'Ese punto de venta no existe.');
-    const r = await pool.query('INSERT INTO productos (punto, nombre, precio) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [punto, nombre, precio]);
+    const r = await pool.query('INSERT INTO productos (punto, nombre, precio, restringido) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING', [punto, nombre, precio, !!req.body.restringido]);
     if (!r.rowCount) throw new Fallo(409, 'Ese producto ya existe en este punto.');
     await auditar(req.u.nombre, 'Creó producto', `${punto} · ${nombre} · ${aUnidades(precio)}`);
     res.status(201).json({ ok: true });
@@ -563,7 +688,8 @@ function crearApp(pool) {
     const nombre = req.body.nombre === undefined ? p.nombre : texto(req.body.nombre, 'El nombre del producto', 40);
     const precio = req.body.precio === undefined ? Number(p.precio) : aCentavos(req.body.precio);
     try {
-      await pool.query('UPDATE productos SET nombre = $2, precio = $3 WHERE id = $1', [id, nombre, precio]);
+      const restr = req.body.restringido === undefined ? p.restringido : !!req.body.restringido;
+      await pool.query('UPDATE productos SET nombre = $2, precio = $3, restringido = $4 WHERE id = $1', [id, nombre, precio, restr]);
     } catch (e) {
       if (e.code === '23505') throw new Fallo(409, 'Ya existe otro producto con ese nombre en este punto.');
       throw e;
@@ -592,25 +718,131 @@ function crearApp(pool) {
     res.json({ cod, estado: rows[0].est, saldo: aUnidades(rows[0].saldo), moneda: rows[0].moneda });
   }));
 
+  // ---------- cierre de jornada ----------
+  // Resumen de un día (en la zona horaria del negocio) para imprimir o guardar en PDF.
+  app.get('/api/jornada', puede('reportes'), h(async (req, res) => {
+    const cfg = (await pool.query('SELECT * FROM config WHERE id = 1')).rows[0];
+    let fecha = String(req.query.fecha || '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) {
+      fecha = (await pool.query("SELECT to_char(now() AT TIME ZONE $1, 'YYYY-MM-DD') AS f", [cfg.zona])).rows[0].f;
+    }
+    const dia = (col) => `${col} >= ($1::date::timestamp AT TIME ZONE $2) AND ${col} < (($1::date + 1)::timestamp AT TIME ZONE $2)`;
+    const mv = (await pool.query(`SELECT id, t, tipo, cod, monto, punto, op, met, anula, motivo, detalle FROM movimientos WHERE ${dia('t')} ORDER BY id`, [fecha, cfg.zona])).rows
+      .map((m) => ({ ...m, id: Number(m.id), anula: m.anula ? Number(m.anula) : null, monto: Number(m.monto) }));
+    const tu = (await pool.query(`SELECT * FROM turnos WHERE ${dia('abierto')} ORDER BY id`, [fecha, cfg.zona])).rows;
+    const pend = (await pool.query("SELECT COALESCE(SUM(saldo),0) AS s, COUNT(*) FILTER (WHERE est='Activa') AS a FROM manillas")).rows[0];
+    const anulados = new Set(mv.filter((m) => m.anula).map((m) => m.anula));
+    const suma = (L) => L.reduce((a, m) => a + Math.abs(m.monto), 0);
+    const agrupar = (L, k) => {
+      const o = {};
+      for (const m of L) { const x = (o[m[k] || '—'] ||= { n: 0, total: 0 }); x.n++; x.total += Math.abs(m.monto); }
+      return Object.entries(o).map(([nombre, x]) => ({ nombre, n: x.n, total: aUnidades(x.total) })).sort((a, b) => b.total - a.total);
+    };
+    const de = (t) => mv.filter((m) => m.tipo === t);
+    const cobros = de('Cobro').filter((m) => !anulados.has(m.id));
+    const prod = {};
+    for (const m of cobros) for (const d of m.detalle || []) { const x = (prod[d.nombre] ||= { n: 0, total: 0 }); x.n += d.cant; x.total += Math.round(d.precio * 100) * d.cant; }
+    res.json({
+      fecha, zona: cfg.zona, generado: Date.now(), marca: marcaDe(cfg), moneda: cfg.moneda,
+      totales: {
+        recargas: aUnidades(suma(de('Recarga'))), nRecargas: de('Recarga').length,
+        cobros: aUnidades(suma(cobros)), nCobros: cobros.length,
+        anulaciones: aUnidades(suma(de('Anulación'))), nAnulaciones: de('Anulación').length,
+        devoluciones: aUnidades(suma(de('Devolución'))), nDevoluciones: de('Devolución').length,
+        ticket: cobros.length ? aUnidades(Math.round(suma(cobros) / cobros.length)) : 0,
+        manillasUsadas: new Set(mv.map((m) => m.cod)).size,
+        saldoPendiente: aUnidades(pend.s), manillasActivas: Number(pend.a),
+      },
+      porPunto: agrupar(cobros, 'punto'),
+      porMetodo: agrupar(de('Recarga'), 'met'),
+      porCajero: agrupar(de('Recarga'), 'op'),
+      porVendedor: agrupar(cobros, 'op'),
+      productos: Object.entries(prod).map(([nombre, x]) => ({ nombre, n: x.n, total: aUnidades(x.total) })).sort((a, b) => b.total - a.total).slice(0, 15),
+      anulaciones: de('Anulación').map((m) => ({ id: m.id, t: new Date(m.t).getTime(), cod: m.cod, punto: m.punto, op: m.op, monto: aUnidades(m.monto), motivo: m.motivo, anula: m.anula })),
+      turnos: tu.map(fmtTurno),
+    });
+  }));
+
+  // ---------- respaldo ----------
+  // Descarga de todos los datos en un archivo JSON (sin claves ni sesiones).
+  app.get('/api/respaldo', puede('configurar'), h(async (req, res) => {
+    const q = async (sql) => (await pool.query(sql)).rows;
+    const datos = {
+      sistema: 'sistema-cashless', version: 1, generado: new Date().toISOString(), nota: 'Montos en centavos.',
+      config: await q('SELECT * FROM config'),
+      usuarios: await q('SELECT id, nombre, rol, creado FROM usuarios ORDER BY creado'),
+      puntos: await q('SELECT * FROM puntos ORDER BY creado'),
+      tipos: await q('SELECT * FROM tipos ORDER BY creado'),
+      metodos: await q('SELECT * FROM metodos ORDER BY creado'),
+      productos: await q('SELECT * FROM productos ORDER BY id'),
+      manillas: await q('SELECT * FROM manillas ORDER BY cod'),
+      movimientos: await q('SELECT * FROM movimientos ORDER BY id'),
+      turnos: await q('SELECT * FROM turnos ORDER BY id'),
+      auditoria: await q('SELECT * FROM auditoria ORDER BY id'),
+    };
+    await auditar(req.u.nombre, 'Descargó un respaldo', `${datos.manillas.length} manillas, ${datos.movimientos.length} movimientos`);
+    const f = new Date().toISOString().slice(0, 10);
+    res.set('Content-Disposition', `attachment; filename="respaldo-cashless-${f}.json"`);
+    res.type('application/json').send(JSON.stringify(datos, null, 1));
+  }));
+
   // ---------- datos de demostración ----------
+  // Cada rubro trae sus puntos, productos, tipos de cliente y métodos para presentar el sistema.
+  // Productos: [nombre, precio, restringido]; tipos: [nombre, tope diario, con restricción].
+  const RUBROS = {
+    evento: {
+      nombre: 'Festival / evento', marca: ['Festival Cashless', 'Paga con tu manilla en todo el evento', '#7c3aed'],
+      puntos: { 'Barra principal': [['Cerveza', 25, 1], ['Gaseosa', 12], ['Agua', 8], ['Trago de la casa', 35, 1]],
+        'Patio de comidas': [['Hamburguesa', 45], ['Salchipapa', 30], ['Empanada', 10], ['Porción de pizza', 22]],
+        'Merchandising': [['Gorra', 60], ['Polera oficial', 90], ['Llavero', 15]] },
+      tipos: [['General', 0, false], ['VIP', 0, false], ['Menor de edad', 150, true]],
+      metodos: ['Efectivo', 'QR', 'Tarjeta'], recargas: [100, 150, 200, 300],
+    },
+    hotel: {
+      nombre: 'Hotel / club / resort', marca: ['Resort Cashless', 'Todo tu consumo en una sola manilla', '#0e7490'],
+      puntos: { 'Restaurante': [['Desayuno buffet', 70], ['Almuerzo ejecutivo', 85], ['Cena a la carta', 120]],
+        'Bar de la piscina': [['Cóctel', 45, 1], ['Jugo natural', 20], ['Cerveza', 25, 1], ['Agua', 10]],
+        'Spa': [['Masaje relajante', 250], ['Sauna', 80]], 'Tienda': [['Bloqueador solar', 65], ['Toalla', 90]] },
+      tipos: [['Huésped', 0, false], ['Socio', 0, false], ['Niño', 100, true]],
+      metodos: ['Efectivo', 'Tarjeta', 'Cargo a la habitación'], recargas: [300, 500, 800],
+    },
+    colegio: {
+      nombre: 'Colegio / universidad', marca: ['Colegio Cashless', 'Recreo sin efectivo', '#16a34a'],
+      puntos: { 'Cafetería': [['Sándwich', 12], ['Salteña', 8], ['Jugo', 6], ['Fruta', 4]],
+        'Kiosco': [['Galletas', 5], ['Chocolate', 7, 1], ['Agua', 4]], 'Librería': [['Cuaderno', 15], ['Bolígrafo', 3], ['Fotocopia', 1]] },
+      tipos: [['Estudiante', 0, false], ['Docente', 0, false], ['Estudiante primaria', 40, true]],
+      metodos: ['Efectivo', 'QR', 'Transferencia'], recargas: [50, 100, 150],
+    },
+    parque: {
+      nombre: 'Parque / centro recreativo', marca: ['Parque Cashless', 'Diversión sin billetera', '#ea580c'],
+      puntos: { 'Juegos': [['Montaña rusa', 30], ['Carros chocones', 20], ['Rueda de la fortuna', 15]],
+        'Comidas': [['Pipocas', 12], ['Hot dog', 18], ['Gaseosa', 10], ['Helado', 10]],
+        'Souvenirs': [['Peluche', 55], ['Foto recuerdo', 25]] },
+      tipos: [['Adulto', 0, false], ['Grupo escolar', 80, false], ['Niño', 120, false]],
+      metodos: ['Efectivo', 'QR', 'Tarjeta'], recargas: [80, 120, 200],
+    },
+  };
+  app.get('/api/demo/rubros', h(async (_req, res) => res.json(Object.entries(RUBROS).map(([id, r]) => ({ id, nombre: r.nombre })))));
+
   app.post('/api/demo', puede('configurar'), h(async (req, res) => {
+    const id = Object.hasOwn(RUBROS, String(req.body?.rubro)) ? req.body.rubro : 'evento';
+    const R = RUBROS[id];
     const r = await tx(async (c) => {
       const usado = await c.query('SELECT (SELECT COUNT(*) FROM manillas) + (SELECT COUNT(*) FROM movimientos) + (SELECT COUNT(*) FROM puntos) AS n');
       if (Number(usado.rows[0].n) > 0) throw new Fallo(409, 'Los datos de demostración solo se cargan en un sistema vacío. Usa "Borrar todos los datos" primero.');
-      const puntos = { 'Barra': [['Cerveza', 25], ['Gaseosa', 12], ['Agua', 8], ['Trago de la casa', 35]],
-        'Comidas': [['Hamburguesa', 45], ['Salchipapa', 30], ['Empanada', 10], ['Porción de pizza', 22]],
-        'Tienda': [['Gorra', 60], ['Polera', 90], ['Llavero', 15]] };
       const prod = {};
-      for (const [p, lista] of Object.entries(puntos)) {
+      for (const [p, lista] of Object.entries(R.puntos)) {
         await c.query('INSERT INTO puntos (nombre) VALUES ($1)', [p]);
         prod[p] = [];
-        for (const [n, pr] of lista) {
-          const x = await c.query('INSERT INTO productos (punto, nombre, precio) VALUES ($1,$2,$3) RETURNING id', [p, n, pr * 100]);
-          prod[p].push({ id: Number(x.rows[0].id), nombre: n, precio: pr * 100 });
+        for (const [n, pr, rest] of lista) {
+          const x = await c.query('INSERT INTO productos (punto, nombre, precio, restringido) VALUES ($1,$2,$3,$4) RETURNING id', [p, n, pr * 100, !!rest]);
+          prod[p].push({ id: Number(x.rows[0].id), nombre: n, precio: pr * 100, rest: !!rest });
         }
       }
-      for (const m of ['Efectivo', 'QR', 'Tarjeta']) await c.query('INSERT INTO metodos (nombre) VALUES ($1)', [m]);
-      for (const t of ['General', 'VIP']) await c.query('INSERT INTO tipos (nombre) VALUES ($1)', [t]);
+      for (const m of R.metodos) await c.query('INSERT INTO metodos (nombre) VALUES ($1)', [m]);
+      for (const [t, tope, rest] of R.tipos) await c.query('INSERT INTO tipos (nombre, tope_diario, restringido) VALUES ($1,$2,$3)', [t, tope * 100, rest]);
+      // La marca de ejemplo solo se aplica si todavía no se personalizó.
+      await c.query("UPDATE config SET marca_nombre=$1, marca_lema=$2, marca_color=$3 WHERE id=1 AND marca_nombre='Sistema Cashless' AND marca_logo IS NULL", R.marca);
       const cods = Array.from({ length: 60 }, (_, i) => pad(i + 1));
       await c.query('INSERT INTO manillas (cod) SELECT unnest($1::text[])', [cods]);
       const nombres = ['Ana Rojas', 'Luis Vargas', 'María Quispe', 'Jorge Flores', 'Sofía Mamani', 'Diego Choque', 'Valeria Rivero', 'Carlos Gutiérrez', 'Lucía Paz', 'Andrés Soliz'];
@@ -623,17 +855,19 @@ function crearApp(pool) {
       let movs = 0;
       for (let i = 0; i < 36; i++) {
         const cod = cods[i];
-        const cli = i < nombres.length ? nombres[i] : '';
-        await c.query("UPDATE manillas SET est='Activa', cli=$2, tipo=$3 WHERE cod=$1", [cod, cli, i % 6 === 0 ? 'VIP' : 'General']);
+        const [tipo, , rest] = i % 7 === 0 ? R.tipos[2] : i % 5 === 0 ? R.tipos[1] : R.tipos[0];
+        await c.query("UPDATE manillas SET est='Activa', cli=$2, tipo=$3 WHERE cod=$1", [cod, i < nombres.length ? nombres[i] : '', tipo]);
         let t = new Date(base + Math.floor(rnd() * 9 * 3600000));
-        const carga = pick([100, 150, 200, 300]) * 100;
+        const carga = pick(R.recargas) * 100;
         let saldo = carga;
-        await c.query("INSERT INTO movimientos (t,tipo,cod,monto,punto,op,met) VALUES ($1,'Recarga',$2,$3,'Caja',$4,$5)", [t, cod, carga, ops[0], pick(['Efectivo', 'Efectivo', 'QR', 'Tarjeta'])]);
+        await c.query("INSERT INTO movimientos (t,tipo,cod,monto,punto,op,met) VALUES ($1,'Recarga',$2,$3,'Caja',$4,$5)", [t, cod, carga, ops[0], pick([R.metodos[0], ...R.metodos])]);
         movs++;
         const nCobros = 1 + Math.floor(rnd() * 4);
         for (let k = 0; k < nCobros; k++) {
           const p = pick(Object.keys(prod));
-          const it = pick(prod[p]); const cant = 1 + Math.floor(rnd() * 2);
+          const opciones = prod[p].filter((x) => !(rest && x.rest));
+          if (!opciones.length) continue;
+          const it = pick(opciones), cant = 1 + Math.floor(rnd() * 2);
           const monto = it.precio * cant;
           if (monto > saldo) break;
           saldo -= monto;
@@ -644,8 +878,8 @@ function crearApp(pool) {
         }
         await c.query('UPDATE manillas SET saldo=$2 WHERE cod=$1', [cod, saldo]);
       }
-      await auditar(req.u.nombre, 'Cargó datos de demostración', `${cods.length} manillas, ${movs} movimientos`, c);
-      return { manillas: cods.length, activas: 36, movimientos: movs };
+      await auditar(req.u.nombre, 'Cargó datos de demostración', `${R.nombre}: ${cods.length} manillas, ${movs} movimientos`, c);
+      return { rubro: R.nombre, manillas: cods.length, activas: 36, movimientos: movs, puntos: Object.keys(R.puntos).length };
     });
     res.status(201).json(r);
   }));

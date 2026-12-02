@@ -104,6 +104,19 @@ CREATE TABLE IF NOT EXISTS auditoria (
 );
 CREATE INDEX IF NOT EXISTS auditoria_t ON auditoria (t);
 
+-- Marca del cliente (nombre, lema, color y logo) y zona horaria de la jornada
+ALTER TABLE config ADD COLUMN IF NOT EXISTS marca_nombre TEXT NOT NULL DEFAULT 'Sistema Cashless';
+ALTER TABLE config ADD COLUMN IF NOT EXISTS marca_lema   TEXT NOT NULL DEFAULT 'Pagos sin contacto con manillas';
+ALTER TABLE config ADD COLUMN IF NOT EXISTS marca_color  TEXT NOT NULL DEFAULT '#2457d6';
+ALTER TABLE config ADD COLUMN IF NOT EXISTS marca_logo   TEXT;
+ALTER TABLE config ADD COLUMN IF NOT EXISTS zona TEXT NOT NULL DEFAULT 'America/La_Paz';
+-- Límites: monto máximo por cobro (0 = sin límite), tope diario y restricción por tipo de cliente
+ALTER TABLE config ADD COLUMN IF NOT EXISTS lim_cobro BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE tipos ADD COLUMN IF NOT EXISTS tope_diario BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE tipos ADD COLUMN IF NOT EXISTS restringido BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE productos ADD COLUMN IF NOT EXISTS restringido BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE INDEX IF NOT EXISTS movimientos_cod_t ON movimientos (cod, t);
+
 CREATE TABLE IF NOT EXISTS sesiones (
   token_hash TEXT PRIMARY KEY,
   usuario_id TEXT NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,

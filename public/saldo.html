@@ -35,7 +35,7 @@ button:disabled{opacity:.5}
 <body>
 <main class="card">
   <div class="brand"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#111827" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M7 8.5a5 5 0 0 1 0 7"/><path d="M10.5 6a9 9 0 0 1 0 12"/><path d="M14 3.5a13 13 0 0 1 0 17"/></svg></div>
-    <div><h1>Consulta tu saldo</h1><small>Escribe el código impreso en tu manilla</small></div></div>
+    <div><h1>Consulta tu saldo</h1><small id="mk">Escribe el código impreso en tu manilla</small></div></div>
   <form id="f">
     <label for="cod">Código de la manilla</label>
     <input id="cod" inputmode="numeric" autocomplete="off" placeholder="000001" maxlength="20" required>
@@ -57,6 +57,12 @@ $("f").onsubmit=async e=>{e.preventDefault();$("b").disabled=true;
   }catch(x){$("r").innerHTML=`<div class="res err">${esc(x.message)}</div>`}
   $("b").disabled=false};
 if(q){$("cod").value=q;$("f").requestSubmit()}
+// Marca del negocio: logo, color y nombre
+fetch("api/marca").then(r=>r.json()).then(m=>{
+  if(m.color&&m.color!=="#2457d6"){document.documentElement.style.setProperty("--accent",m.color);document.documentElement.style.setProperty("--signal",m.color)}
+  $("mk").textContent=m.nombre+" · escribe el código de tu manilla";document.title="Consulta de saldo · "+m.nombre;
+  if(m.logo){const l=document.querySelector(".logo");l.style.background="#fff";l.style.overflow="hidden";l.innerHTML=`<img alt="" src="${esc(m.logo)}" style="width:100%;height:100%;object-fit:contain">`}
+}).catch(()=>{});
 </script>
 </body>
 </html>

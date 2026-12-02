@@ -45,6 +45,22 @@ Sistema cashless independiente con manillas NFC: servidor (Node.js + Express) y 
 - **Ficha de manilla**: al tocar un código se ve el cliente, el saldo y todo su historial.
 - **Registro de auditoría** (Reportes): creación, edición y borrado de puntos, productos, tipos, métodos y usuarios; cambios de clave, moneda y políticas; anulaciones; bloqueos por intentos fallidos; carga de demo y borrado de datos. No se borra con "Borrar todos los datos".
 
+## Marca, límites, cierre de jornada y respaldo
+
+- **Marca del negocio** (Configuración): nombre, lema, color principal y logo (PNG, JPG, WEBP o SVG de hasta 200 KB). Se ve en el ingreso, la barra lateral, los comprobantes, la consulta de saldo, las etiquetas QR y el cierre de jornada.
+- **Límites** (Configuración):
+  - Monto máximo por cobro, para todo el sistema.
+  - Por tipo de cliente: **tope de gasto diario** y **restringido**. Un tipo restringido no puede comprar productos marcados como restringidos (por ejemplo, alcohol para menores).
+  - El día se cuenta en la zona horaria del negocio (`America/La_Paz` por defecto).
+- **Cierre de jornada** (Reportes → Cierre de jornada, o `/jornada.html?fecha=AAAA-MM-DD`): página para imprimir o guardar en PDF. Incluye:
+  - ventas por punto y por operador
+  - recargas por método y por cajero
+  - turnos con su diferencia
+  - productos más vendidos y anulaciones
+  - espacio para firmas
+- **Descargar respaldo** (Configuración → Datos): un archivo JSON con todos los datos. No incluye claves ni sesiones. Complementa los respaldos automáticos de la base en Coolify.
+- **Demostración por rubro**: Festival o evento, Hotel/club/resort, Colegio/universidad o Parque/centro recreativo. Cada uno trae sus puntos, productos, tipos de cliente con límites y métodos de pago. Si la marca aún no se personalizó, también aplica una marca de ejemplo.
+
 ## Ejecutar en local
 
 ```
@@ -64,6 +80,19 @@ npm test
 ```
 
 Las pruebas borran y recrean las tablas de esa base: usa una base solo para pruebas.
+
+**Prueba de carga** (misma advertencia: vacía la base):
+
+```
+npm run carga
+```
+
+Por defecto simula 40 terminales que envían 3.000 cobros sobre 300 manillas, y reenvía 1 de cada 20 cobros. Al final verifica que:
+- ningún saldo quede negativo
+- ningún reenvío se cobre dos veces
+- la caja cuadre
+
+Resultado en una PC de desarrollo: unos 380 cobros por segundo, con una mediana de unos 100 ms. Se ajusta con `MANILLAS`, `COBROS` y `TERMINALES`.
 
 ## Desplegar en Coolify
 
@@ -102,4 +131,8 @@ Las pruebas borran y recrean las tablas de esa base: usa una base solo para prue
 | GET | /api/manillas/:cod (ficha) | Admin, Supervisor, Caja, Contador |
 | GET | /api/auditoria | Admin, Supervisor, Contador |
 | GET | /api/saldo/:cod | público |
-| POST | /api/demo | Administrador |
+| POST | /api/demo (`{ rubro }`) | Administrador |
+| GET | /api/demo/rubros · /api/marca | público |
+| PUT | /api/tipos/:nombre/reglas | Administrador |
+| GET | /api/jornada?fecha= | Admin, Supervisor, Contador |
+| GET | /api/respaldo | Administrador |

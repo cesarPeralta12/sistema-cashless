@@ -236,3 +236,155 @@ test('editar producto, renombrar punto, editar usuario, ficha y auditoría', asy
   }
   assert.equal((await api('GET', 'auditoria', null, 'u4')).status, 403);
 });
+
+test('marca del cliente: pública, validada y auditada', async () => {
+  assert.equal((await api('PUT', 'config', { marca: { nombre: 'Club Andino', lema: 'Bienvenidos', color: '#0e7490' } })).status, 200);
+  const m = await (await fetch(base + 'marca')).json();
+  assert.equal(m.nombre, 'Club Andino');
+  assert.equal(m.color, '#0e7490');
+  assert.equal((await api('PUT', 'config', { marca: { color: 'rojo' } })).status, 400);
+  assert.equal((await api('PUT', 'config', { marca: { logo: 'javascript:alert(1)' } })).status, 400);
+  assert.equal((await api('PUT', 'config', { marca: { logo: 'data:image/png;base64,iVBORw0KGgo=' } })).status, 200);
+  assert.equal((await api('PUT', 'config', { marca: { nombre: 'X' } }, 'u2')).status, 403);
+  await api('PUT', 'config', { marca: { nombre: 'Sistema Cashless', logo: null, color: '#2457d6' } });
+});
+
+test('límites: monto máximo por cobro, tope diario y productos restringidos', async () => {
+  await api('POST', 'tipos', { nombre: 'Menor' });
+  assert.equal((await api('PUT', 'tipos/Menor/reglas', { tope: 50, restringido: true })).status, 200);
+  await api('POST', 'productos', { punto: 'Barra B', nombre: 'Cerveza', precio: 20, restringido: true });
+  await api('POST', 'productos', { punto: 'Barra B', nombre: 'Agua', precio: 20 });
+  await api('POST', 'manillas/registrar', { desde: 900, cantidad: 2 });
+  await api('POST', 'manillas/900/activar', { tipo: 'Menor' });
+  await api('POST', 'recargas', { cod: '900', monto: 200, metodo: 'Efectivo' });
+  const { body } = await api('GET', 'estado');
+  const id = (n) => body.productos.find((p) => p.nombre === n && p.punto === 'Barra B').id;
+  assert.equal(body.tiposInfo.find((t) => t.nombre === 'Menor').tope, 50);
+  // producto restringido rechazado para el tipo Menor
+  const r1 = await api('POST', 'cobros', { cod: '900', punto: 'Barra B', items: [{ id: id('Cerveza'), cant: 1 }] });
+  assert.equal(r1.status, 409);
+  assert.match(r1.body.error, /no permitido/);
+  // tope diario de 50: 40 pasa, 20 más no
+  assert.equal((await api('POST', 'cobros', { cod: '900', punto: 'Barra B', items: [{ id: id('Agua'), cant: 2 }] })).status, 201);
+  const r2 = await api('POST', 'cobros', { cod: '900', punto: 'Barra B', items: [{ id: id('Agua'), cant: 1 }] });
+  assert.equal(r2.status, 409);
+  assert.match(r2.body.error, /tope diario/);
+  // monto máximo por cobro (general)
+  await api('POST', 'manillas/901/activar', {});
+  await api('POST', 'recargas', { cod: '901', monto: 500, metodo: 'Efectivo' });
+  await api('PUT', 'config', { limCobro: 100 });
+  assert.equal((await api('POST', 'cobros', { cod: '901', punto: 'Barra B', monto: 150 })).status, 409);
+  assert.equal((await api('POST', 'cobros', { cod: '901', punto: 'Barra B', monto: 100 })).status, 201);
+  await api('PUT', 'config', { limCobro: 0 });
+  assert.equal((await api('POST', 'cobros', { cod: '901', punto: 'Barra B', monto: 150 })).status, 201);
+});
+
+test('cierre de jornada: totales del día y permisos', async () => {
+  const r = await api('GET', 'jornada');
+  assert.equal(r.status, 200);
+  const t = r.body.totales;
+  assert.ok(t.nCobros > 0 && t.cobros > 0);
+  assert.ok(r.body.porPunto.some((p) => p.nombre === 'Barra B'));
+  assert.equal(Math.round(r.body.porPunto.reduce((a, p) => a + p.total, 0) * 100), Math.round(t.cobros * 100));
+  assert.equal((await api('GET', 'jornada', null, 'u2')).status, 200); // supervisor
+  assert.equal((await api('GET', 'jornada', null, 'u4')).status, 403);
+  const vacio = await api('GET', 'jornada?fecha=2020-01-01');
+  assert.equal(vacio.body.totales.nCobros, 0);
+});
+
+test('respaldo: solo administrador y sin claves', async () => {
+  const r = await fetch(base + 'respaldo', { headers: { Cookie: cookies.u1 } });
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get('content-disposition'), /respaldo-cashless/);
+  const txt = await r.text();
+  const j = JSON.parse(txt);
+  assert.ok(j.movimientos.length > 0);
+  assert.ok(!/clave_hash|token_hash/.test(txt));
+  assert.equal((await api('GET', 'respaldo', null, 'u2')).status, 403);
+});
+
+test('demo por rubro: hotel con sus puntos y reglas', async () => {
+  const rub = await (await fetch(base + 'demo/rubros')).json();
+  assert.deepEqual(rub.map((x) => x.id), ['evento', 'hotel', 'colegio', 'parque']);
+  await api('POST', 'reset');
+  const r = await api('POST', 'demo', { rubro: 'hotel' });
+  assert.equal(r.status, 201);
+  const { body } = await api('GET', 'estado');
+  assert.ok(body.puntos.includes('Spa'));
+  assert.ok(body.metodos.includes('Cargo a la habitación'));
+  assert.equal(body.tiposInfo.find((t) => t.nombre === 'Niño').restringido, true);
+  assert.equal(body.marca.nombre, 'Resort Cashless');
+  // ningún niño compró productos restringidos en la demo
+  const restr = new Set(body.productos.filter((p) => p.restringido).map((p) => p.id));
+  const ninos = new Set(Object.values(body.manillas).filter((m) => m.tipo === 'Niño').map((m) => m.cod));
+  assert.ok(!body.movs.some((m) => ninos.has(m.cod) && (m.detalle || []).some((d) => restr.has(d.id))));
+});
+
+test('renombrar un tipo de cliente conserva los límites de sus manillas', async () => {
+  await api('POST', 'tipos', { nombre: 'Infantil' });
+  await api('PUT', 'tipos/Infantil/reglas', { tope: 10 });
+  await api('POST', 'puntos', { nombre: 'Kiosco' });
+  await api('POST', 'manillas/registrar', { desde: 950, cantidad: 1 });
+  await api('POST', 'manillas/950/activar', { tipo: 'Infantil' });
+  await api('POST', 'recargas', { cod: '950', monto: 100, metodo: 'Efectivo' });
+  assert.equal((await api('PUT', 'tipos/Infantil', { nombre: 'Niños' })).status, 200);
+  const { body } = await api('GET', 'estado');
+  assert.equal(body.manillas['000950'].tipo, 'Niños');
+  assert.equal((await api('POST', 'cobros', { cod: '950', punto: 'Kiosco', monto: 50 })).status, 409);
+});
+
+test('totales e informes cuentan todos los movimientos, no solo los últimos 2.000', async () => {
+  await pool.query("INSERT INTO movimientos (tipo,cod,monto,punto,op,met) SELECT 'Recarga','000950',100,'Caja','Caja 1','Efectivo' FROM generate_series(1,2500)");
+  await pool.query("UPDATE manillas SET saldo = saldo + 250000 WHERE cod = '000950'");
+  const { body } = await api('GET', 'estado');
+  const R = body.resumen;
+  assert.equal(Math.round((R.rec - R.cob - R.dev - R.saldo) * 100), 0, 'la caja debe cuadrar');
+  assert.ok(R.n > 2500);
+  const m = await api('GET', 'movimientos?tipo=Recarga');
+  assert.ok(m.body.total > 2500);
+  assert.equal(m.body.sumas.Recarga.total, R.rec);
+  assert.equal(m.body.movs.length, Math.min(3000, m.body.total));
+  assert.equal((await api('GET', 'movimientos', null, 'u4')).status, 403);
+});
+
+test('el logo se sirve aparte y no infla los datos', async () => {
+  const logo = 'data:image/png;base64,' + 'A'.repeat(200000);
+  await api('PUT', 'config', { marca: { logo } });
+  const { body } = await api('GET', 'estado');
+  assert.match(body.marca.logo, /^api\/logo\?v=/);
+  const r = await fetch(base + 'logo');
+  assert.equal(r.headers.get('content-type'), 'image/png');
+  assert.match(r.headers.get('cache-control'), /immutable/);
+  await api('PUT', 'config', { marca: { logo: null } });
+  assert.equal((await fetch(base + 'logo')).status, 404);
+});
+
+test('cliente restringido no puede pagar con monto libre donde hay productos restringidos', async () => {
+  // Tipo restringido en un bar que vende un producto restringido
+  await api('POST', 'tipos', { nombre: 'Menor R' });
+  await api('PUT', 'tipos/Menor%20R/reglas', { restringido: true });
+  await api('POST', 'puntos', { nombre: 'Bar R' });
+  await api('POST', 'productos', { punto: 'Bar R', nombre: 'Vino', precio: 30, restringido: true });
+  await api('POST', 'manillas/registrar', { desde: 960, cantidad: 1 });
+  await api('POST', 'manillas/960/activar', { tipo: 'Menor R' });
+  await api('POST', 'recargas', { cod: '960', monto: 30, metodo: 'Efectivo' });
+  const r = await api('POST', 'cobros', { cod: '960', punto: 'Bar R', monto: 20 });
+  assert.equal(r.status, 409);
+  assert.match(r.body.error, /monto libre/);
+  // en un punto sin productos restringidos sí puede
+  assert.equal((await api('POST', 'cobros', { cod: '960', punto: 'Kiosco', monto: 5 })).status, 201);
+});
+
+test('el perfil Punto de consumo no recibe clientes ni movimientos ajenos', async () => {
+  cookies.u4 = await login('u4', '5555');
+  const { status, body } = await api('GET', 'estado', null, 'u4');
+  assert.equal(status, 200);
+  assert.deepEqual(body.manillas, {});
+  assert.equal(body.resumen, null);
+  assert.deepEqual(body.turnos, []);
+  assert.equal(body.usuarios.length, 1);
+  assert.ok(body.movs.every((m) => m.op === body.usuarios[0].nombre));
+  assert.ok(body.puntos.length > 0 && body.productos.length > 0); // lo necesario para cobrar
+  // y puede seguir cobrando
+  assert.equal((await api('POST', 'cobros', { cod: '950', punto: 'Kiosco', monto: 1 }, 'u4')).status, 201);
+});
