@@ -5,14 +5,24 @@
   "description": "Sistema cashless con manillas NFC: servidor y base de datos",
   "main": "server.js",
   "type": "commonjs",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "start": "node server.js",
+    "build": "vite build",
+    "dev": "vite",
     "test": "node --test test/api.test.js",
     "carga": "node test/carga.js"
   },
   "dependencies": {
+    "@vitejs/plugin-react": "4.3.4",
     "express": "4.21.2",
-    "pg": "8.13.1"
+    "lucide-react": "0.460.0",
+    "pg": "8.13.1",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "react-router-dom": "6.28.0",
+    "vite": "5.4.11"
   }
 }

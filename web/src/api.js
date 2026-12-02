@@ -1,0 +1,31 @@
+// Conexión con el servidor. Toda la información vive en el servidor (/api).
+let alExpirar = () => {};
+export const onSesionExpirada = (fn) => { alExpirar = fn; };
+
+export async function api(method, path, body) {
+  let r;
+  try {
+    r = await fetch('/api/' + path, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new Error('Sin conexión con el servidor. Revisa tu internet e inténtalo de nuevo.');
+  }
+  let j = {};
+  try { j = await r.json(); } catch { /* sin cuerpo */ }
+  if (r.status === 401 && path !== 'login' && path !== 'yo') alExpirar(j.error);
+  if (!r.ok) {
+    const e = new Error(j.error || `Error del servidor (${r.status}).`);
+    e.status = r.status;
+    throw e;
+  }
+  return j;
+}
+
+export const get = (p) => api('GET', p);
+export const post = (p, b) => api('POST', p, b);
+export const put = (p, b) => api('PUT', p, b);
+export const del = (p) => api('DELETE', p);

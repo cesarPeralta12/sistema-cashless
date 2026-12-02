@@ -3,6 +3,7 @@
 // corre en una transacción y valida estado y saldo en la base de datos.
 const express = require('express');
 const path = require('path');
+const fs = require('fs');
 const crypto = require('crypto');
 const A = require('./auth');
 
@@ -886,7 +887,17 @@ function crearApp(pool) {
   }));
 
   // ---------- pantalla ----------
-  app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] }));
+  // La app (React) se compila en dist/; public/ guarda las páginas sueltas (saldo, etiquetas, jornada) y la PWA.
+  const DIST = path.join(__dirname, 'dist');
+  const hayApp = fs.existsSync(path.join(DIST, 'index.html'));
+  if (hayApp) app.use(express.static(DIST, { index: false, setHeaders: (res, f) => { if (f.includes(path.sep + 'assets' + path.sep)) res.set('Cache-Control', 'public, max-age=31536000, immutable'); } }));
+  app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'], index: false }));
+  // Cualquier otra dirección (p. ej. /cobro o /reportes) abre la app.
+  app.get(/^\/(?!api\/).*/, (req, res, next) => {
+    if (!hayApp) return next();
+    res.set('Cache-Control', 'no-cache');
+    res.sendFile(path.join(DIST, 'index.html'));
+  });
 
   // ---------- errores ----------
   app.use('/api', (_req, res) => res.status(404).json({ error: 'Ruta no encontrada.' }));
