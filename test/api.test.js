@@ -202,8 +202,12 @@ test('datos de demostración solo en un sistema vacío', async () => {
   assert.ok(body.movs.every((m) => m.t <= Date.now()));
   const sum = (t) => body.movs.filter((m) => m.tipo === t).reduce((a, m) => a + m.monto, 0);
   const saldo = Object.values(body.manillas).reduce((a, m) => a + m.saldo, 0);
-  assert.equal(Math.round((sum('Recarga') + sum('Cobro') - saldo) * 100), 0);
+  const neto = body.movs.reduce((x, m) => x + (m.tipo === 'Traspaso' ? 0 : m.monto), 0);
+  assert.equal(Math.round((neto - saldo) * 100), 0);
+  assert.ok(body.evento); // deja un evento abierto
+  assert.equal((await api('GET', 'eventos')).body.length, 3);
   assert.equal((await api('POST', 'demo')).status, 409);
+  await api('POST', 'eventos/cerrar');
 });
 
 test('editar producto, renombrar punto, editar usuario, ficha y auditoría', async () => {
@@ -318,6 +322,7 @@ test('demo por rubro: hotel con sus puntos y reglas', async () => {
   const restr = new Set(body.productos.filter((p) => p.restringido).map((p) => p.id));
   const ninos = new Set(Object.values(body.manillas).filter((m) => m.tipo === 'Niño').map((m) => m.cod));
   assert.ok(!body.movs.some((m) => ninos.has(m.cod) && (m.detalle || []).some((d) => restr.has(d.id))));
+  await api('POST', 'eventos/cerrar');
 });
 
 test('renombrar un tipo de cliente conserva los límites de sus manillas', async () => {

@@ -311,7 +311,7 @@ function General() {
   const [rubros, setRubros] = useState([]), [rubro, setRubro] = useState('evento');
   const [mDemo, , correrDemo] = useMsg();
   useEffect(() => { get('demo/rubros').then(setRubros).catch(() => {}); }, []);
-  const vacio = !Object.keys(D.manillas).length && !D.movs.length && !D.puntos.length;
+  const vacio = !Object.keys(D.manillas).length && !D.movs.length && !D.puntos.length && !D.evento;
   const pol = [['devolver', 'Devolver saldo'], ['mantener', 'Mantener saldo'], ['cerrar', 'Cerrar manilla']];
 
   return (
@@ -334,7 +334,7 @@ function General() {
           <Panel titulo="Datos de demostración" icono={Database} sub="Carga puntos, productos, manillas y ventas de ejemplo según el rubro para presentar el sistema.">
             <div className="row">
               <div><select value={rubro} onChange={(e) => setRubro(e.target.value)} aria-label="Rubro">{rubros.map((x) => <option key={x.id} value={x.id}>{x.nombre}</option>)}</select></div>
-              <button className="btn primary" onClick={() => correrDemo(() => post('demo', { rubro }), (r) => `✓ Demo de ${r.rubro} cargada: ${r.manillas} manillas (${r.activas} activas), ${r.puntos} puntos con productos y ${r.movimientos} movimientos.`)}>Cargar demo</button>
+              <button className="btn primary" onClick={() => correrDemo(() => post('demo', { rubro }), (r) => `✓ Demo de ${r.rubro} cargada: ${r.manillas} manillas (${r.activas} activas), ${r.puntos} puntos con productos, ${r.eventos} eventos y ${r.movimientos} movimientos.`)}>Cargar demo</button>
             </div>
             <div style={{ marginTop: 10 }}><Msg m={mDemo} /></div>
           </Panel>

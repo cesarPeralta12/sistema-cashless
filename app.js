@@ -896,7 +896,7 @@ function crearApp(pool) {
     const id = Object.hasOwn(RUBROS, String(req.body?.rubro)) ? req.body.rubro : 'evento';
     const R = RUBROS[id];
     const r = await tx(async (c) => {
-      const usado = await c.query('SELECT (SELECT COUNT(*) FROM manillas) + (SELECT COUNT(*) FROM movimientos) + (SELECT COUNT(*) FROM puntos) AS n');
+      const usado = await c.query('SELECT (SELECT COUNT(*) FROM manillas) + (SELECT COUNT(*) FROM movimientos) + (SELECT COUNT(*) FROM puntos) + (SELECT COUNT(*) FROM eventos) AS n');
       if (Number(usado.rows[0].n) > 0) throw new Fallo(409, 'Los datos de demostración solo se cargan en un sistema vacío. Usa "Borrar todos los datos" primero.');
       const prod = {};
       for (const [p, lista] of Object.entries(R.puntos)) {
@@ -913,41 +913,91 @@ function crearApp(pool) {
       await c.query("UPDATE config SET marca_nombre=$1, marca_lema=$2, marca_color=$3 WHERE id=1 AND marca_nombre='Sistema Cashless' AND marca_logo IS NULL", R.marca);
       const cods = Array.from({ length: 60 }, (_, i) => pad(i + 1));
       await c.query('INSERT INTO manillas (cod) SELECT unnest($1::text[])', [cods]);
-      const nombres = ['Ana Rojas', 'Luis Vargas', 'María Quispe', 'Jorge Flores', 'Sofía Mamani', 'Diego Choque', 'Valeria Rivero', 'Carlos Gutiérrez', 'Lucía Paz', 'Andrés Soliz'];
+      const nombres = ['Ana Rojas', 'Luis Vargas', 'María Quispe', 'Jorge Flores', 'Sofía Mamani', 'Diego Choque', 'Valeria Rivero', 'Carlos Gutiérrez', 'Lucía Paz', 'Andrés Soliz',
+        'Camila Torrez', 'Mateo Arce', 'Daniela Vaca', 'Sebastián Ríos', 'Paola Méndez', 'Rodrigo Salas'];
       // generador determinista para que la demo sea igual cada vez
       let seed = 7; const rnd = () => ((seed = (seed * 9301 + 49297) % 233280) / 233280);
       const pick = (a) => a[Math.floor(rnd() * a.length)];
-      // Los movimientos se reparten en las últimas 16 horas (nunca en el futuro).
-      const base = Date.now() - 16 * 3600000;
-      const ops = ['Caja 1', 'Punto 1'];
-      let movs = 0;
-      for (let i = 0; i < 36; i++) {
-        const cod = cods[i];
-        const [tipo, , rest] = i % 7 === 0 ? R.tipos[2] : i % 5 === 0 ? R.tipos[1] : R.tipos[0];
-        await c.query("UPDATE manillas SET est='Activa', cli=$2, tipo=$3 WHERE cod=$1", [cod, i < nombres.length ? nombres[i] : '', tipo]);
-        let t = new Date(base + Math.floor(rnd() * 9 * 3600000));
-        const carga = pick(R.recargas) * 100;
-        let saldo = carga;
-        await c.query("INSERT INTO movimientos (t,tipo,cod,monto,punto,op,met) VALUES ($1,'Recarga',$2,$3,'Caja',$4,$5)", [t, cod, carga, ops[0], pick([R.metodos[0], ...R.metodos])]);
-        movs++;
-        const nCobros = 1 + Math.floor(rnd() * 4);
-        for (let k = 0; k < nCobros; k++) {
-          const p = pick(Object.keys(prod));
-          const opciones = prod[p].filter((x) => !(rest && x.rest));
-          if (!opciones.length) continue;
-          const it = pick(opciones), cant = 1 + Math.floor(rnd() * 2);
-          const monto = it.precio * cant;
-          if (monto > saldo) break;
-          saldo -= monto;
-          t = new Date(t.getTime() + (10 + Math.floor(rnd() * 80)) * 60000);
-          await c.query("INSERT INTO movimientos (t,tipo,cod,monto,punto,op,detalle) VALUES ($1,'Cobro',$2,$3,$4,$5,$6)",
-            [t, cod, -monto, p, ops[1], JSON.stringify([{ id: it.id, nombre: it.nombre, cant, precio: it.precio / 100 }])]);
-          movs++;
+      const zona = (await c.query('SELECT zona FROM config WHERE id = 1')).rows[0].zona;
+      const H = 3600000, ahora = Date.now();
+      // Tres jornadas: anteayer y ayer (cerradas) y hoy (abierta). Nada queda en el futuro.
+      const noches = [
+        { ini: ahora - 50 * H, dur: 8 * H, cerrada: true, falta: 0 },
+        { ini: ahora - 26 * H, dur: 8 * H, cerrada: true, falta: 2000 },
+        { ini: ahora - 5 * H, dur: 5 * H - 10 * 60000, cerrada: false, falta: 0 },
+      ];
+      const ins = (cols, vals) => c.query(`INSERT INTO movimientos (${cols}) VALUES (${vals.map((_, i) => '$' + (i + 1)).join(',')}) RETURNING id`, vals);
+      const vendidos = {};
+      let movs = 0, activas = 0, eventos = 0;
+      for (const [k, N] of noches.entries()) {
+        const dia = new Date(N.ini).toLocaleDateString('es-BO', { weekday: 'long', day: 'numeric', month: 'long', timeZone: zona });
+        const fin = N.cerrada ? new Date(N.ini + N.dur) : null;
+        const ev = (await c.query('INSERT INTO eventos (nombre, inicio, fin, abrio, cerro) VALUES ($1,$2,$3,$4,$5) RETURNING id',
+          [`${R.nombre.split(' /')[0]} · ${dia.charAt(0).toUpperCase() + dia.slice(1)}`, new Date(N.ini), fin, 'Supervisor', fin ? 'Supervisor' : null])).rows[0].id;
+        eventos++;
+        const turno = (await c.query('INSERT INTO turnos (usuario_id, usuario, abierto, inicial) VALUES ($1,$2,$3,$4) RETURNING id', ['u3', 'Caja 1', new Date(N.ini - 15 * 60000), 50000])).rows[0].id;
+        let efectivo = 0, devuelto = 0;
+        const cobros = [];
+        for (let j = 0; j < 12; j++) {
+          const i = k * 12 + j, cod = cods[i];
+          const [tipo, , rest] = i % 7 === 0 ? R.tipos[2] : i % 5 === 0 ? R.tipos[1] : R.tipos[0];
+          await c.query("UPDATE manillas SET est='Activa', cli=$2, tipo=$3 WHERE cod=$1", [cod, i < nombres.length ? nombres[i] : '', tipo]);
+          let t = N.ini + Math.floor(rnd() * N.dur * 0.6);
+          let saldo = 0;
+          const recargar = async () => {
+            const carga = pick(R.recargas) * 100, met = pick([R.metodos[0], ...R.metodos]);
+            saldo += carga; if (/efectivo/i.test(met)) efectivo += carga;
+            await ins('t,tipo,cod,monto,punto,op,met,turno_id,evento_id', [new Date(t), 'Recarga', cod, carga, 'Caja', 'Caja 1', met, turno, ev]); movs++;
+          };
+          await recargar();
+          const nCobros = 2 + Math.floor(rnd() * 4);
+          for (let q = 0; q < nCobros; q++) {
+            const p = pick(Object.keys(prod));
+            const opciones = prod[p].filter((x) => !(rest && x.rest));
+            const it = pick(opciones), cant = 1 + Math.floor(rnd() * 2), monto = it.precio * cant;
+            const t2 = t + (8 + Math.floor(rnd() * 50)) * 60000;
+            if (t2 > N.ini + N.dur) break;
+            t = t2;
+            if (monto > saldo) { if (q === 2) await recargar(); else continue; } // a veces vuelve a caja a recargar
+            if (monto > saldo) continue;
+            saldo -= monto;
+            const id = (await ins('t,tipo,cod,monto,punto,op,detalle,evento_id', [new Date(t), 'Cobro', cod, -monto, p, 'Punto 1', JSON.stringify([{ id: it.id, nombre: it.nombre, cant, precio: it.precio / 100 }]), ev])).rows[0].id;
+            cobros.push({ id, cod, monto, p, t, it, cant });
+            vendidos[it.id] = (vendidos[it.id] || 0) + cant;
+            movs++;
+          }
+          // En las noches cerradas, uno de cada cuatro devuelve su saldo y la manilla queda libre.
+          if (N.cerrada && j % 4 === 3) {
+            t += 20 * 60000;
+            if (saldo > 0) { await ins('t,tipo,cod,monto,punto,op,turno_id,evento_id', [new Date(t), 'Devolución', cod, -saldo, 'Caja', 'Caja 1', turno, ev]); movs++; devuelto += saldo; }
+            await c.query("UPDATE manillas SET est='Disponible', cli='', tipo='', saldo=0 WHERE cod=$1", [cod]);
+            continue;
+          }
+          await c.query('UPDATE manillas SET saldo=$2 WHERE cod=$1', [cod, saldo]);
+          activas++;
         }
-        await c.query('UPDATE manillas SET saldo=$2 WHERE cod=$1', [cod, saldo]);
+        // Una anulación por noche (monto mal cobrado), con su saldo de vuelta.
+        const a = cobros.find((x) => !(N.cerrada && cods.indexOf(x.cod) % 12 % 4 === 3));
+        if (a) {
+          await ins('t,tipo,cod,monto,punto,op,anula,motivo,evento_id', [new Date(a.t + 3 * 60000), 'Anulación', a.cod, a.monto, a.p, 'Supervisor', a.id, 'Producto cobrado dos veces', ev]); movs++;
+          await c.query('UPDATE manillas SET saldo = saldo + $2 WHERE cod=$1', [a.cod, a.monto]);
+          vendidos[a.it.id] -= a.cant;
+        }
+        // Cierre de turno: la segunda noche faltó efectivo para que se vea la diferencia.
+        if (N.cerrada) {
+          const esperado = 50000 + efectivo - devuelto;
+          await c.query('UPDATE turnos SET cerrado=$2, esperado=$3, declarado=$4 WHERE id=$1', [turno, new Date(N.ini + N.dur + 20 * 60000), esperado, esperado - N.falta]);
+        }
       }
-      await auditar(req.u.nombre, 'Cargó datos de demostración', `${R.nombre}: ${cods.length} manillas, ${movs} movimientos`, c);
-      return { rubro: R.nombre, manillas: cods.length, activas: 36, movimientos: movs, puntos: Object.keys(R.puntos).length };
+      // Stock: casi todo con control; uno bajo, uno agotado y algunos sin control.
+      const todos = Object.values(prod).flat();
+      for (const [n, x] of todos.entries()) {
+        const stock = n === 0 ? 3 : n === todos.length - 1 ? 0 : n % 4 === 2 ? null : 24 + Math.floor(rnd() * 60);
+        await c.query('UPDATE productos SET stock=$2 WHERE id=$1', [x.id, stock]);
+      }
+      void vendidos;
+      await auditar(req.u.nombre, 'Cargó datos de demostración', `${R.nombre}: ${cods.length} manillas, ${eventos} eventos, ${movs} movimientos`, c);
+      return { rubro: R.nombre, manillas: cods.length, activas, movimientos: movs, puntos: Object.keys(R.puntos).length, eventos };
     });
     res.status(201).json(r);
   }));
