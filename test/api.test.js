@@ -388,3 +388,12 @@ test('el perfil Punto de consumo no recibe clientes ni movimientos ajenos', asyn
   // y puede seguir cobrando
   assert.equal((await api('POST', 'cobros', { cod: '950', punto: 'Kiosco', monto: 1 }, 'u4')).status, 201);
 });
+
+test('borrar todos los datos vuelve la marca a la de fábrica', async () => {
+  await api('PUT', 'config', { marca: { nombre: 'Resort X', lema: 'Hola', color: '#0e7490', logo: 'data:image/png;base64,iVBORw0KGgo=' } });
+  assert.equal((await api('POST', 'reset')).status, 200);
+  const m = await (await fetch(base + 'marca')).json();
+  assert.equal(m.nombre, 'Sistema Cashless');
+  assert.equal(m.color, '#2457d6');
+  assert.equal(m.logo, null);
+});

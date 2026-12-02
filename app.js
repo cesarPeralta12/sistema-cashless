@@ -42,7 +42,7 @@ function aCentavos(x) {
 const aUnidades = (c) => Number(c) / 100;
 function texto(x, campo, max = 80) {
   const v = String(x ?? '').trim();
-  if (!v) throw new Fallo(400, `Falta ${campo}.`);
+  if (!v) throw new Fallo(400, `Falta ${campo.charAt(0).toLowerCase() + campo.slice(1)}.`);
   if (v.length > max) throw new Fallo(400, `${campo} es demasiado largo.`);
   return v;
 }
@@ -469,8 +469,9 @@ function crearApp(pool) {
     await tx(async (c) => {
       await c.query('TRUNCATE movimientos, manillas, productos, puntos, tipos, metodos, turnos RESTART IDENTITY');
       await c.query("DELETE FROM usuarios WHERE id NOT IN ('u1','u2','u3','u4','u5')");
-      await c.query("UPDATE config SET moneda='Bs', pol_devolver=TRUE, pol_mantener=TRUE, pol_cerrar=TRUE, lim_cobro=0 WHERE id = 1");
-      await auditar(req.u.nombre, 'Borró todos los datos', 'Manillas, movimientos, puntos, productos, tipos, métodos y turnos', c);
+      await c.query(`UPDATE config SET moneda='Bs', pol_devolver=TRUE, pol_mantener=TRUE, pol_cerrar=TRUE, lim_cobro=0,
+        marca_nombre=DEFAULT, marca_lema=DEFAULT, marca_color=DEFAULT, marca_logo=NULL WHERE id = 1`);
+      await auditar(req.u.nombre, 'Borró todos los datos', 'Manillas, movimientos, puntos, productos, tipos, métodos, turnos y marca', c);
     });
     res.json({ ok: true });
   }));

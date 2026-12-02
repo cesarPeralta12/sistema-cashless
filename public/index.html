@@ -1015,7 +1015,7 @@ $("f-marca").onsubmit=async e=>{e.preventDefault();
   const r=await accion(()=>api("PUT","config",{marca}),{el:"mk-msg",ok:"✓ Marca guardada"});
   if(r){LOGO_NUEVO=undefined;$("mk-logo").value="";renderMarcaForm()}};
 $("cf-mon").onchange=e=>accion(()=>api("PUT","config",{moneda:e.target.value.trim()||"Bs"}));
-$("reset").onclick=()=>{$("reset-c").innerHTML=`<div class="confirm"><span>¿Borrar manillas, movimientos y configuración? No se puede deshacer.</span><button class="btn danger" id="rs-y">Sí, borrar</button><button class="btn" id="rs-n">Cancelar</button></div>`;
+$("reset").onclick=()=>{$("reset-c").innerHTML=`<div class="confirm"><span>¿Borrar manillas, movimientos, configuración y marca? No se puede deshacer.</span><button class="btn danger" id="rs-y">Sí, borrar</button><button class="btn" id="rs-n">Cancelar</button></div>`;
   $("rs-n").onclick=()=>$("reset-c").innerHTML="";
   $("rs-y").onclick=async()=>{const r=await accion(()=>api("POST","reset"),{ok:"Datos borrados"});$("reset-c").innerHTML="";if(r){C={paso:0,punto:"",monto:"",items:{},libre:false};renderSesion()}}};
 
@@ -1038,8 +1038,9 @@ function renderPerm(){
 function renderProductos(){
   const v=$("pr-pt").value;
   $("pr-pt").innerHTML=D.puntos.length?D.puntos.map(p=>`<option ${p===v?"selected":""}>${esc(p)}</option>`).join(""):`<option value="">Primero crea un punto</option>`;
-  const L=D.productos||[];
-  $("t-prod").innerHTML=`<tr><th>Punto</th><th>Producto</th><th class="num">Precio</th><th></th></tr>`+(L.length?L.map(x=>`<tr><td>${esc(x.punto)}</td><td>${esc(x.nombre)}${x.restringido?' <span class="pill p-bad">Restringido</span>':""}</td><td class="num">${money(x.precio)}</td><td><div class="acts"><button class="btn sm" data-epr="${x.id}">Editar</button><button class="btn sm danger" data-dpr="${x.id}">Quitar</button></div></td></tr>`).join(""):emptyRow(4,"Sin productos","Opcional: con productos, el cobro se hace tocando el producto en lugar de escribir el monto."));
+  // Solo los productos del punto elegido arriba.
+  const pt=$("pr-pt").value,L=(D.productos||[]).filter(x=>x.punto===pt);
+  $("t-prod").innerHTML=`<tr><th>Producto de ${esc(pt||"—")}</th><th class="num">Precio</th><th></th></tr>`+(L.length?L.map(x=>`<tr><td>${esc(x.nombre)}${x.restringido?' <span class="pill p-bad">Restringido</span>':""}</td><td class="num">${money(x.precio)}</td><td><div class="acts"><button class="btn sm" data-epr="${x.id}">Editar</button><button class="btn sm danger" data-dpr="${x.id}">Quitar</button></div></td></tr>`).join(""):emptyRow(3,pt?"Sin productos en "+esc(pt):"Sin productos","Agrega el primero con el formulario de arriba. Con productos, el cobro se hace tocando el producto en lugar de escribir el monto."));
   $("t-prod").querySelectorAll("[data-dpr]").forEach(b=>b.onclick=()=>accion(()=>api("DELETE",`productos/${b.dataset.dpr}`),{ok:"Producto quitado"}));
   $("t-prod").querySelectorAll("[data-epr]").forEach(b=>b.onclick=()=>{
     const x=L.find(y=>y.id===+b.dataset.epr);
@@ -1049,6 +1050,7 @@ function renderProductos(){
   });
   $("demo-box").hidden=Object.keys(D.manillas).length>0||D.movs.length>0||D.puntos.length>0;
 }
+$("pr-pt").onchange=()=>{$("pr-msg").innerHTML="";renderProductos()};
 $("f-prod").onsubmit=async e=>{e.preventDefault();
   const r=await accion(()=>api("POST","productos",{punto:$("pr-pt").value,nombre:$("pr-nom").value,precio:$("pr-pre").value,restringido:$("pr-res").checked}),{el:"pr-msg",ok:"✓ Producto agregado"});
   if(r){$("pr-nom").value="";$("pr-pre").value="";$("pr-res").checked=false;$("pr-nom").focus()}};
