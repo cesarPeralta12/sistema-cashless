@@ -1,0 +1,8 @@
+# Este proyecto es un servidor Node (API + app React compilada), no un sitio estático.
+providers = ["node"]
+
+[phases.build]
+cmds = ["npm run build"]
+
+[start]
+cmd = "node server.js"
