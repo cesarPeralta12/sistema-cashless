@@ -14,6 +14,10 @@ export async function api(method, path, body) {
   } catch {
     throw new Error('Sin conexión con el servidor. Revisa tu internet e inténtalo de nuevo.');
   }
+  // Si no llega JSON, el servidor no está respondiendo (p. ej. un despliegue mal configurado).
+  if (!(r.headers.get('content-type') || '').includes('application/json')) {
+    throw new Error('El servidor no está respondiendo. Inténtalo de nuevo en un momento.');
+  }
   let j = {};
   try { j = await r.json(); } catch { /* sin cuerpo */ }
   if (r.status === 401 && path !== 'login' && path !== 'yo') alExpirar(j.error);
