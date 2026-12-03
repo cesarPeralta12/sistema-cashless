@@ -125,6 +125,7 @@ function crearApp(pool) {
   }));
 
   // ---------- sesión ----------
+  const intentosIp = new Map();
   app.post('/api/login', h(async (req, res) => {
     const id = String(req.body.usuario ?? ''), clave = String(req.body.clave ?? '');
     const { rows } = await pool.query('SELECT * FROM usuarios WHERE id = $1', [id]);
@@ -135,14 +136,23 @@ function crearApp(pool) {
       const min = Math.ceil((new Date(u.bloqueado_hasta) - new Date()) / 60000);
       throw new Fallo(429, `Demasiados intentos fallidos. Prueba de nuevo en ${min} minuto${min === 1 ? '' : 's'}.`);
     }
+    // Límite por IP, además del bloqueo por usuario.
+    const ip = req.ip || 'x', ahoraL = Date.now();
+    const vi = (intentosIp.get(ip) || []).filter((t) => ahoraL - t < 15 * 60000);
+    if (vi.length >= 30) throw new Fallo(429, 'Demasiados intentos desde este equipo. Espera unos minutos.');
     if (!A.verificarClave(clave, u.clave_hash)) {
-      const n = u.intentos + 1;
-      if (n >= A.MAX_INTENTOS) {
-        await pool.query(`UPDATE usuarios SET intentos = 0, bloqueado_hasta = now() + interval '${A.MINUTOS_BLOQUEO} minutes' WHERE id = $1`, [id]);
+      vi.push(ahoraL); intentosIp.set(ip, vi);
+      if (intentosIp.size > 5000) intentosIp.clear();
+      // Contador atómico en la base: peticiones simultáneas no pueden saltarse el bloqueo.
+      const n = (await pool.query(`UPDATE usuarios SET intentos = intentos + 1,
+          bloqueado_hasta = CASE WHEN intentos + 1 >= $2 THEN now() + interval '${A.MINUTOS_BLOQUEO} minutes' ELSE bloqueado_hasta END
+        WHERE id = $1 AND (bloqueado_hasta IS NULL OR bloqueado_hasta <= now()) RETURNING intentos`, [id, A.MAX_INTENTOS])).rows[0];
+      if (!n) throw new Fallo(429, 'Demasiados intentos fallidos. Prueba de nuevo más tarde.');
+      if (n.intentos >= A.MAX_INTENTOS) {
+        await pool.query('UPDATE usuarios SET intentos = 0 WHERE id = $1', [id]);
         await auditar(u.nombre, 'Usuario bloqueado', `${A.MAX_INTENTOS} intentos fallidos de inicio de sesión`);
         throw new Fallo(429, `Demasiados intentos fallidos. Usuario bloqueado por ${A.MINUTOS_BLOQUEO} minutos.`);
       }
-      await pool.query('UPDATE usuarios SET intentos = $2 WHERE id = $1', [id, n]);
       throw malo;
     }
     await pool.query('UPDATE usuarios SET intentos = 0, bloqueado_hasta = NULL WHERE id = $1', [id]);
@@ -366,6 +376,9 @@ function crearApp(pool) {
       if (ya.rowCount) throw new Fallo(409, 'Ese cobro ya fue anulado.');
       const man = await manillaPara(c, m.cod);
       if (man.est === 'Disponible') throw new Fallo(409, `La manilla #${m.cod} ya fue devuelta y liberada; resuelve la devolución en caja.`);
+      // Si después del cobro el saldo se devolvió o se traspasó, la manilla puede ser de otra persona: no se le abona.
+      const despues = await c.query("SELECT tipo FROM movimientos WHERE cod = $1 AND id > $2 AND tipo IN ('Devolución','Traspaso') LIMIT 1", [m.cod, id]);
+      if (despues.rowCount) throw new Fallo(409, `Después de este cobro la manilla #${m.cod} tuvo una ${despues.rows[0].tipo.toLowerCase()}; no se puede anular desde aquí. Resuélvelo en caja.`);
       const monto = -Number(m.monto);
       const u = await c.query('UPDATE manillas SET saldo = saldo + $2 WHERE cod = $1 RETURNING saldo', [m.cod, monto]);
       await c.query("INSERT INTO movimientos (tipo,cod,monto,punto,op,anula,motivo) VALUES ('Anulación',$1,$2,$3,$4,$5,$6)",
@@ -532,7 +545,7 @@ function crearApp(pool) {
     if (!m.rows[0]) throw new Fallo(404, 'Esa manilla no está registrada.');
     const mv = await pool.query('SELECT id, t, tipo, monto, punto, op, met, motivo, anula, detalle FROM movimientos WHERE cod = $1 ORDER BY id DESC LIMIT 500', [cod]);
     res.json({
-      ...m.rows[0], saldo: aUnidades(m.rows[0].saldo),
+      ...m.rows[0], saldo: aUnidades(m.rows[0].saldo), clave: await claveDe(cod),
       movs: mv.rows.map((x) => ({ ...x, id: Number(x.id), anula: x.anula ? Number(x.anula) : null, t: new Date(x.t).getTime(), monto: aUnidades(x.monto) })),
     });
   }));
@@ -610,14 +623,23 @@ function crearApp(pool) {
   app.post('/api/recargas', puede('recargar'), h(async (req, res) => {
     const cod = normCod(req.body.cod), monto = aCentavos(req.body.monto);
     const metodo = texto(req.body.metodo, 'El método de recarga', 40);
+    const idem = req.body.idem ? String(req.body.idem).slice(0, 80) : null;
     const r = await tx(async (c) => {
+      // Reintento de una recarga ya registrada (doble clic o corte de conexión): no se vuelve a cargar.
+      if (idem) {
+        const prev = (await c.query("SELECT id, t, cod, monto, met FROM movimientos WHERE idem = $1 AND tipo = 'Recarga'", [idem])).rows[0];
+        if (prev) {
+          const s = Number((await c.query('SELECT saldo FROM manillas WHERE cod = $1', [prev.cod])).rows[0].saldo);
+          return { repetido: true, id: Number(prev.id), t: new Date(prev.t).getTime(), monto: aUnidades(prev.monto), metodo: prev.met, antes: aUnidades(s - Number(prev.monto)), saldo: aUnidades(s) };
+        }
+      }
       const ok = await c.query('SELECT 1 FROM metodos WHERE nombre=$1', [metodo]);
       if (!ok.rowCount) throw new Fallo(400, 'Ese método de recarga no existe.');
       const turno = await turnoRequerido(c, req.u);
       const m = await manillaPara(c, cod);
       if (m.est !== 'Activa') throw new Fallo(409, `La manilla #${cod} no está activa (${m.est.toLowerCase()}).`);
       const u = await c.query('UPDATE manillas SET saldo = saldo + $2 WHERE cod=$1 RETURNING saldo', [cod, monto]);
-      const ins = await c.query("INSERT INTO movimientos (tipo,cod,monto,punto,op,met,turno_id) VALUES ('Recarga',$1,$2,'Caja',$3,$4,$5) RETURNING id, t", [cod, monto, req.u.nombre, metodo, turno ? turno.id : null]);
+      const ins = await c.query("INSERT INTO movimientos (tipo,cod,monto,punto,op,met,turno_id,idem) VALUES ('Recarga',$1,$2,'Caja',$3,$4,$5,$6) RETURNING id, t", [cod, monto, req.u.nombre, metodo, turno ? turno.id : null, idem]);
       return { id: Number(ins.rows[0].id), t: new Date(ins.rows[0].t).getTime(), monto: aUnidades(monto), metodo, antes: aUnidades(m.saldo), saldo: aUnidades(u.rows[0].saldo) };
     });
     res.status(201).json({ cod, ...r });
@@ -763,6 +785,25 @@ function crearApp(pool) {
     res.json({ ok: true });
   }));
 
+  // ---------- clave de consulta ----------
+  // Cada manilla tiene una clave de 6 caracteres derivada de su código y del secreto del negocio.
+  // Va impresa en la etiqueta (y dentro del QR): sin ella no se puede consultar el saldo de otra manilla.
+  const LETRAS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let secretoCache = null;
+  async function claveDe(cod) {
+    if (!secretoCache) secretoCache = (await pool.query('SELECT secreto FROM config WHERE id = 1')).rows[0].secreto;
+    const b = crypto.createHmac('sha256', secretoCache).update('consulta|' + cod).digest();
+    let s = ''; for (let i = 0; i < 6; i++) s += LETRAS[b[i] % 32];
+    return s;
+  }
+  app.get('/api/etiquetas', puede('manillas'), h(async (req, res) => {
+    const d = Math.floor(Number(req.query.desde)), hh = Math.floor(Number(req.query.hasta));
+    if (!(d >= 1) || !(hh >= d) || hh - d > 499) throw new Fallo(400, 'Rango no válido (máximo 500 etiquetas).');
+    const L = [];
+    for (let i = d; i <= hh; i++) { const cod = String(i).padStart(6, '0'); L.push({ cod, clave: await claveDe(cod) }); }
+    res.json(L);
+  }));
+
   // ---------- consulta pública de saldo ----------
   // Solo devuelve estado y saldo (sin nombre ni historial). Límite de consultas por IP.
   const consultas = new Map();
@@ -773,6 +814,9 @@ function crearApp(pool) {
     v.push(ahora); consultas.set(ip, v);
     if (consultas.size > 5000) consultas.clear();
     const cod = normCod(req.params.cod);
+    const k = String(req.query.k || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const bien = await claveDe(cod);
+    if (k.length !== 6 || !crypto.timingSafeEqual(Buffer.from(k), Buffer.from(bien))) throw new Fallo(404, 'Código o clave incorrectos. Revisa la etiqueta de tu manilla.');
     const { rows } = await pool.query('SELECT m.est, m.saldo, c.moneda FROM manillas m, config c WHERE m.cod = $1 AND c.id = 1', [cod]);
     if (!rows[0] || rows[0].est === 'Disponible') throw new Fallo(404, 'No encontramos una manilla activa con ese código.');
     // Últimos movimientos, sin nombre de cliente ni de operador.

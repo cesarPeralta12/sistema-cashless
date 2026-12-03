@@ -142,6 +142,18 @@ CREATE TRIGGER movimientos_evento BEFORE INSERT ON movimientos FOR EACH ROW EXEC
 -- Stock por producto (NULL = sin control de stock)
 ALTER TABLE productos ADD COLUMN IF NOT EXISTS stock INT CHECK (stock >= 0);
 
+-- Libro de movimientos inmutable: solo se agregan filas (una corrección es otro movimiento).
+CREATE OR REPLACE FUNCTION movimientos_inmutable() RETURNS trigger AS $f$
+BEGIN
+  RAISE EXCEPTION 'El libro de movimientos no se puede modificar ni borrar';
+END $f$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS movimientos_inmutable ON movimientos;
+CREATE TRIGGER movimientos_inmutable BEFORE UPDATE OR DELETE ON movimientos FOR EACH ROW EXECUTE FUNCTION movimientos_inmutable();
+
+-- Secreto del negocio para la clave de consulta de saldo impresa en cada manilla
+ALTER TABLE config ADD COLUMN IF NOT EXISTS secreto TEXT;
+UPDATE config SET secreto = md5(random()::text || clock_timestamp()::text) || md5(random()::text || clock_timestamp()::text) WHERE secreto IS NULL;
+
 CREATE TABLE IF NOT EXISTS sesiones (
   token_hash TEXT PRIMARY KEY,
   usuario_id TEXT NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,

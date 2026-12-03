@@ -41,10 +41,12 @@ button:disabled{opacity:.5}
 <body>
 <main class="card">
   <div class="brand"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#111827" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M7 8.5a5 5 0 0 1 0 7"/><path d="M10.5 6a9 9 0 0 1 0 12"/><path d="M14 3.5a13 13 0 0 1 0 17"/></svg></div>
-    <div><h1>Consulta tu saldo</h1><small id="mk">Escribe el código impreso en tu manilla</small></div></div>
+    <div><h1>Consulta tu saldo</h1><small id="mk">Escribe el código y la clave de tu manilla</small></div></div>
   <form id="f">
     <label for="cod">Código de la manilla</label>
     <input id="cod" inputmode="numeric" autocomplete="off" placeholder="000001" maxlength="20" required>
+    <label for="k" style="margin-top:12px">Clave (en la etiqueta)</label>
+    <input id="k" autocomplete="off" autocapitalize="characters" placeholder="ABC234" maxlength="6" required>
     <button type="submit" id="b">Consultar</button>
   </form>
   <div id="r" aria-live="polite"></div>
@@ -53,7 +55,7 @@ button:disabled{opacity:.5}
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-const q=new URLSearchParams(location.search).get("c");
+const qs=new URLSearchParams(location.search),q=qs.get("c"),qk=qs.get("k");
 const num=n=>Math.abs(+n).toLocaleString("es-BO",{minimumFractionDigits:2,maximumFractionDigits:2});
 const cuando=t=>new Date(t).toLocaleString("es-BO",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"});
 function movs(j){
@@ -64,17 +66,17 @@ function movs(j){
 }
 $("f").onsubmit=async e=>{e.preventDefault();$("b").disabled=true;
   try{
-    const r=await fetch("api/saldo/"+encodeURIComponent($("cod").value.trim()));
+    const r=await fetch("api/saldo/"+encodeURIComponent($("cod").value.trim())+"?k="+encodeURIComponent($("k").value.trim()));
     const j=await r.json();
     if(!r.ok) throw new Error(j.error||"No se pudo consultar.");
     $("r").innerHTML=`<div class="res"><small>Manilla #${esc(j.cod)}</small><div class="s">${esc(j.moneda)} ${(+j.saldo).toLocaleString("es-BO",{maximumFractionDigits:2})}</div><span class="pill ${j.estado==="Activa"?"":"b"}">${esc(j.estado)}</span>${j.estado==="Bloqueada"?'<p style="margin:10px 0 0;font-size:.85rem">Tu manilla está bloqueada. Acércate a caja.</p>':""}</div>`+movs(j);
   }catch(x){$("r").innerHTML=`<div class="res err">${esc(x.message)}</div>`}
   $("b").disabled=false};
-if(q){$("cod").value=q;$("f").requestSubmit()}
+if(q){$("cod").value=q;if(qk){$("k").value=qk;$("f").requestSubmit()}else $("k").focus()}
 // Marca del negocio: logo, color y nombre
 fetch("api/marca").then(r=>r.json()).then(m=>{
   if(m.color&&m.color!=="#2457d6"){document.documentElement.style.setProperty("--accent",m.color);document.documentElement.style.setProperty("--signal",m.color)}
-  $("mk").textContent=m.nombre+" · escribe el código de tu manilla";document.title="Consulta de saldo · "+m.nombre;
+  $("mk").textContent=m.nombre+" · escribe el código y la clave de tu manilla";document.title="Consulta de saldo · "+m.nombre;
   if(m.logo){const l=document.querySelector(".logo");l.style.background="#fff";l.style.overflow="hidden";l.innerHTML=`<img alt="" src="${esc(m.logo)}" style="width:100%;height:100%;object-fit:contain">`}
 }).catch(()=>{});
 </script>

@@ -38,18 +38,18 @@ if(!(d>=1)||!(h>=d)||h-d>499){
 }else if(typeof qrcode!=="function"){
   document.getElementById("hoja").outerHTML='<p class="err">No se pudo cargar el generador de QR. Revisa tu conexión a internet y recarga la página.</p>';
 }else{
-  fetch("api/marca").then(r=>r.json()).catch(()=>({})).then(m=>{
+  Promise.all([fetch("api/marca").then(r=>r.json()).catch(()=>({})),fetch("api/etiquetas?desde="+d+"&hasta="+h,{credentials:"same-origin"}).then(async r=>{const j=await r.json();if(!r.ok)throw new Error(j.error||"Inicia sesión en el sistema para generar etiquetas.");return j})]).then(([m,L])=>{
   const MARCA=String(m.nombre||"CASHLESS").replace(/[&<>"]/g,"").slice(0,24).toUpperCase();
   if(m.color)document.documentElement.style.setProperty("--signal",m.color);
   const base=location.origin+"/saldo.html?c=";
   let html="";
-  for(let i=d;i<=h;i++){
-    const c=pad(i),qr=qrcode(0,"M");qr.addData(base+c);qr.make();
-    html+=`<div class="et"><div class="qr">${qr.createSvgTag({cellSize:2,margin:0,scalable:true})}</div><div><span class="tag">${MARCA}</span><div class="c">#${c}</div><small>Escanea para ver tu saldo</small></div></div>`;
+  for(const e of L){
+    const c=e.cod,qr=qrcode(0,"M");qr.addData(base+c+"&k="+e.clave);qr.make();
+    html+=`<div class="et"><div class="qr">${qr.createSvgTag({cellSize:2,margin:0,scalable:true})}</div><div><span class="tag">${MARCA}</span><div class="c">#${c}</div><small>Clave: <b>${e.clave}</b><br>Escanea para ver tu saldo</small></div></div>`;
   }
   document.getElementById("hoja").innerHTML=html;
   document.getElementById("info").textContent=`#${pad(d)} a #${pad(h)} · ${h-d+1} etiquetas`;
-  });
+  }).catch(x=>{document.getElementById("hoja").outerHTML='<p class="err">'+String(x.message).replace(/[&<>"]/g,"")+'</p>'});
 }
 </script>
 </body>

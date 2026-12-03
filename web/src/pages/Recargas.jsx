@@ -1,10 +1,10 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Clock, Receipt, Wallet } from 'lucide-react';
 import { post } from '../api.js';
 import { useApp } from '../store.jsx';
 import { FilaVacia, Head, Msg, Panel, useMsg } from '../ui.jsx';
 import { CodLink, useComprobante } from '../modales.jsx';
-import { hora, norm } from '../util.js';
+import { hora, norm, uid } from '../util.js';
 
 function Turno() {
   const { D, yo, money } = useApp();
@@ -52,6 +52,8 @@ export default function Recargas() {
   const [cod, setCod] = useState(''), [monto, setMonto] = useState(''), [met, setMet] = useState('');
   const [m, setM, correr] = useMsg();
   const [ult, setUlt] = useState(null);
+  // Identificador de la recarga: se conserva mientras no cambien los datos, así un reintento no carga dos veces.
+  const idem = useRef({ clave: '', id: '' });
   const metodo = D.metodos.includes(met) ? met : D.metodos[0] || '';
   const R = D.movs.filter((x) => x.tipo === 'Recarga').slice(-10).reverse();
   const rapidos = [50, 100, 200, 500];
@@ -60,8 +62,10 @@ export default function Recargas() {
     e.preventDefault();
     if (!D.metodos.length) return setM({ texto: 'Primero agrega un método de recarga en Configuración.', err: true });
     setUlt(null);
-    const r = await correr(() => post('recargas', { cod: norm(cod), monto, metodo }), (r) => `✓ Recarga registrada · #${r.cod} · ${money(r.antes)} → ${money(r.saldo)}`);
-    if (r) { setMonto(''); setUlt(r); toast('Recarga de ' + money(r.saldo - r.antes) + ' registrada'); }
+    const clave = [norm(cod), monto, metodo].join('|');
+    if (idem.current.clave !== clave) idem.current = { clave, id: uid() };
+    const r = await correr(() => post('recargas', { cod: norm(cod), monto, metodo, idem: idem.current.id }), (r) => `✓ Recarga registrada · #${r.cod} · ${money(r.antes)} → ${money(r.saldo)}`);
+    if (r) { idem.current = { clave: '', id: '' }; setMonto(''); setUlt(r); toast('Recarga de ' + money(r.saldo - r.antes) + ' registrada'); }
   };
 
   return (

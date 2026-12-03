@@ -45,6 +45,7 @@ function Ficha({ f }) {
         <div><span>Total recargado</span><b>{money(rec)}</b></div>
         <div><span>Total gastado</span><b>{money(gas)}</b></div>
       </div>
+      {f.clave && <p className="muted" style={{ margin: '4px 0 10px', fontSize: 13 }}>Clave de consulta de saldo del cliente: <b className="mono">{f.clave}</b></p>}
       <div className="tbl">
         <table>
           <thead><tr><th>Fecha</th><th>Movimiento</th><th>Punto</th><th>Operador</th><th className="num">Monto</th></tr></thead>

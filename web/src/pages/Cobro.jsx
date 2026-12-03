@@ -54,7 +54,7 @@ export default function Cobro() {
       setRes({ ok: true, r });
       toast(`Pago aprobado · ${money(r.antes - r.saldo)} en ${pt}`);
       if (navigator.vibrate) navigator.vibrate(60);
-    } catch (e) { setRes({ ok: false, error: e.message }); }
+    } catch (e) { setRes({ ok: false, error: e.message, red: !!e.red, cod: k }); }
     setPaso(2); setBusy(false);
     cargar().catch(() => {});
   };
@@ -141,11 +141,14 @@ export default function Cobro() {
                   </tbody></table>
                 </div>
               ) : (
-                <div className="result bad"><span className="big"><X /></span><h3>Rechazado</h3>{res.error}</div>
+                res.red ? (
+                  <div className="result bad"><span className="big"><X /></span><h3>Sin respuesta del servidor</h3>No sabemos si el cobro se registró. Pulsa «Reintentar»: si ya se cobró, no se cobrará de nuevo.</div>
+                ) : <div className="result bad"><span className="big"><X /></span><h3>Rechazado</h3>{res.error}</div>
               )}
+              {!res.ok && res.red && <button className="btn primary lg" disabled={busy} onClick={() => cobrar(res.cod)}>Reintentar el mismo cobro</button>}
               {res.ok && res.r.id && <button className="btn" onClick={() => ver({ tipo: 'Cobro', id: res.r.id, t: res.r.t, cod: res.r.cod, monto: res.r.antes - res.r.saldo, saldo: res.r.saldo, punto: pt, op: yo.nombre, detalle: res.r.detalle })}><Receipt />Ver comprobante</button>}
-              {!res.ok && <button className="btn" onClick={() => { setCod(''); setPaso(1); }}>Probar con otra manilla</button>}
-              <button className="btn primary lg" onClick={reiniciar}>Nuevo cobro</button>
+              {!res.ok && !res.red && <button className="btn" onClick={() => { setCod(''); setPaso(1); }}>Probar con otra manilla</button>}
+              <button className={res.red ? 'btn' : 'btn primary lg'} onClick={() => { if (!res.red || window.confirm('No sabemos si el cobro anterior se registró. Si empiezas uno nuevo, el cliente podría pagar dos veces. ¿Continuar?')) reiniciar(); }}>Nuevo cobro</button>
             </>}
           </div>
         </div>

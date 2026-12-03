@@ -37,6 +37,10 @@ async function api(method, path, body, usuario = 'u1') {
   return { status: r.status, body: await r.json() };
 }
 
+// Consulta pública con la clave impresa en la etiqueta.
+async function claveDe(cod) { return (await api('GET', `etiquetas?desde=${cod}&hasta=${cod}`)).body[0].clave; }
+async function saldoPublico(cod) { return fetch(base + `saldo/${cod}?k=${await claveDe(cod)}`); }
+
 test('flujo completo: configurar, registrar, recargar, cobrar y cerrar', async () => {
   assert.equal((await api('POST', 'puntos', { nombre: 'Barra 1' })).status, 201);
   assert.equal((await api('POST', 'metodos', { nombre: 'Efectivo' })).status, 201);
@@ -183,12 +187,15 @@ test('cobro con productos: el servidor calcula el total con sus precios', async 
 });
 
 test('consulta pública de saldo: solo estado y saldo', async () => {
-  const r = await fetch(base + 'saldo/10');
+  const r = await saldoPublico(10);
   const j = await r.json();
   assert.equal(r.status, 200);
   assert.equal(j.cod, '000010');
   assert.equal(j.cli, undefined);
-  assert.equal((await fetch(base + 'saldo/40')).status, 404); // registrada pero disponible
+  assert.equal((await saldoPublico(40)).status, 404); // registrada pero disponible
+  assert.equal((await fetch(base + 'saldo/10')).status, 404); // sin clave
+  assert.equal((await fetch(base + 'saldo/10?k=AAAAAA')).status, 404); // clave equivocada
+  assert.equal((await api('GET', 'etiquetas?desde=1&hasta=2', null, 'u4')).status, 403);
 });
 
 test('datos de demostración solo en un sistema vacío', async () => {
@@ -443,7 +450,7 @@ test('stock: se descuenta al cobrar, bloquea al agotarse y vuelve al anular', as
 });
 
 test('la consulta pública de saldo muestra los últimos consumos sin datos personales', async () => {
-  const r = await (await fetch(base + 'saldo/980')).json();
+  const r = await (await saldoPublico(980)).json();
   assert.equal(r.saldo, 200);
   assert.ok(r.movs.length >= 3);
   const cobro = r.movs.find((m) => m.tipo === 'Cobro');
@@ -459,4 +466,34 @@ test('borrar todos los datos vuelve la marca a la de fábrica', async () => {
   assert.equal(m.nombre, 'Sistema Cashless');
   assert.equal(m.color, '#2457d6');
   assert.equal(m.logo, null);
+});
+
+test('seguridad del dinero: recarga repetida, anulación tras devolución, libro inmutable y bloqueo simultáneo', async () => {
+  await api('POST', 'puntos', { nombre: 'Barra 1' });
+  await api('POST', 'metodos', { nombre: 'Efectivo' });
+  await api('POST', 'manillas/registrar', { desde: 1200, cantidad: 2 });
+  await api('POST', 'manillas/1200/activar', { cli: 'Uno' });
+  // La misma recarga enviada dos veces (doble clic o corte) se registra una vez.
+  const a = await api('POST', 'recargas', { cod: '1200', monto: 40, metodo: 'Efectivo', idem: 'rec-1200' });
+  const b = await api('POST', 'recargas', { cod: '1200', monto: 40, metodo: 'Efectivo', idem: 'rec-1200' });
+  assert.equal(a.body.saldo, 40);
+  assert.equal(b.body.saldo, 40);
+  assert.equal(b.body.repetido, true);
+  // Cobro, devolución y la manilla pasa a otra persona: anular ya no puede abonarle el dinero.
+  const cob = await api('POST', 'cobros', { cod: '1200', monto: 10, punto: 'Barra 1', idem: 'c-1200' });
+  assert.equal((await api('POST', 'cierre/1200', { accion: 'devolver' })).status, 200);
+  await api('POST', 'manillas/1200/activar', { cli: 'Otra persona' });
+  const an = await api('POST', `movimientos/${cob.body.id}/anular`, { motivo: 'prueba' });
+  assert.equal(an.status, 409);
+  assert.equal((await api('GET', 'manillas/1200')).body.saldo, 0);
+  // El libro de movimientos no se puede editar ni borrar.
+  await assert.rejects(pool.query('UPDATE movimientos SET monto = 1 WHERE id = $1', [cob.body.id]));
+  await assert.rejects(pool.query('DELETE FROM movimientos WHERE id = $1', [cob.body.id]));
+  // Muchas claves incorrectas a la vez no se saltan el bloqueo.
+  await pool.query("UPDATE usuarios SET intentos = 0, bloqueado_hasta = NULL, clave_hash = $1 WHERE id = 'u5'", [hashClave('contador-prueba')]);
+  const malas = await Promise.all(Array.from({ length: 12 }, () => fetch(base + 'login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ usuario: 'u5', clave: 'mala-clave' }) })));
+  assert.ok(malas.some((r) => r.status === 429), JSON.stringify(malas.map((r) => r.status)));
+  const u = (await pool.query("SELECT bloqueado_hasta > now() AS b FROM usuarios WHERE id = 'u5'")).rows[0];
+  assert.equal(u.b, true);
+  await pool.query("UPDATE usuarios SET intentos = 0, bloqueado_hasta = NULL WHERE id = 'u5'");
 });
