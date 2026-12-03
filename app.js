@@ -577,6 +577,33 @@ function crearApp(pool) {
     res.json({ cod });
   }));
 
+  // ---------- chip NFC ----------
+  // La app de cobro lee el número de serie del chip y lo traduce al código de la manilla.
+  const normChip = (v) => {
+    const s = String(v ?? '').toUpperCase().replace(/[^0-9A-F]/g, '');
+    if (s.length < 8 || s.length > 20) throw new Fallo(400, 'Número de chip no válido.');
+    return s;
+  };
+  app.get('/api/chip/:uid', h(async (req, res) => {
+    const u = await usuario(req);
+    if (![...PERMISOS.cobrar, ...PERMISOS.recargar, ...PERMISOS.manillas].includes(u.rol)) throw new Fallo(403, 'Tu perfil no tiene permiso para esta acción.');
+    const { rows } = await pool.query('SELECT cod, est, saldo FROM manillas WHERE chip = $1', [normChip(req.params.uid)]);
+    if (!rows[0]) throw new Fallo(404, 'Este chip no está vinculado a ninguna manilla. Vincúlalo en caja.');
+    res.json({ cod: rows[0].cod, est: rows[0].est, saldo: aUnidades(rows[0].saldo) });
+  }));
+  app.post('/api/manillas/:cod/chip', puede('manillas'), h(async (req, res) => {
+    const cod = normCod(req.params.cod), chip = normChip(req.body.uid);
+    await tx(async (c) => {
+      const m = await manillaPara(c, cod);
+      const otra = await c.query('SELECT cod FROM manillas WHERE chip = $1 AND cod <> $2', [chip, cod]);
+      if (otra.rowCount) throw new Fallo(409, `Ese chip ya está vinculado a la manilla #${otra.rows[0].cod}.`);
+      if (m.chip && m.chip !== chip && !req.body.reemplazar) throw new Fallo(409, `La manilla #${cod} ya tiene otro chip vinculado.`);
+      await c.query('UPDATE manillas SET chip = $2 WHERE cod = $1', [cod, chip]);
+      await auditar(req.u.nombre, 'Vinculó un chip', `Manilla #${cod} · chip ${chip}`, c);
+    });
+    res.json({ cod, chip });
+  }));
+
   app.post('/api/manillas/:cod/bloquear', puede('manillas'), h(async (req, res) => {
     const cod = normCod(req.params.cod);
     await tx(async (c) => {

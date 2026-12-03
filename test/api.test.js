@@ -497,3 +497,15 @@ test('seguridad del dinero: recarga repetida, anulación tras devolución, libro
   assert.equal(u.b, true);
   await pool.query("UPDATE usuarios SET intentos = 0, bloqueado_hasta = NULL WHERE id = 'u5'");
 });
+
+test('chip NFC: vincular, leer y no repetir', async () => {
+  await api('POST', 'manillas/registrar', { desde: 1300, cantidad: 2 });
+  assert.equal((await api('POST', 'manillas/1300/chip', { uid: '04:a1:b2:c3:d4:e5:f6' })).status, 200);
+  const r = await api('GET', 'chip/04A1B2C3D4E5F6', null, 'u4');
+  assert.equal(r.status, 200);
+  assert.equal(r.body.cod, '001300');
+  assert.equal(r.body.cli, undefined);
+  assert.equal((await api('POST', 'manillas/1301/chip', { uid: '04A1B2C3D4E5F6' })).status, 409);
+  assert.equal((await api('GET', 'chip/0011223344', null, 'u4')).status, 404);
+  assert.equal((await api('POST', 'manillas/1301/chip', { uid: '0011223344' }, 'u4')).status, 403);
+});
