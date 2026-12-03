@@ -154,6 +154,10 @@ CREATE TRIGGER movimientos_inmutable BEFORE UPDATE OR DELETE ON movimientos FOR 
 ALTER TABLE config ADD COLUMN IF NOT EXISTS secreto TEXT;
 UPDATE config SET secreto = md5(random()::text || clock_timestamp()::text) || md5(random()::text || clock_timestamp()::text) WHERE secreto IS NULL;
 
+-- Chip NFC vinculado a cada manilla (número de serie del chip, en hexadecimal)
+ALTER TABLE manillas ADD COLUMN IF NOT EXISTS chip TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS manillas_chip ON manillas (chip) WHERE chip IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS sesiones (
   token_hash TEXT PRIMARY KEY,
   usuario_id TEXT NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
