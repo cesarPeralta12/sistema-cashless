@@ -1,19 +1,104 @@
 import { useEffect, useState } from 'react';
-import { Database, Download, KeyRound, Palette, Pencil, Plus, Settings2, ShieldAlert, Store, Tags, Trash2, Users, Wallet } from 'lucide-react';
+import { CalendarCog, Database, Download, FileUp, Hourglass, KeyRound, Link2, Palette, Pencil, Plus, RefreshCw, Settings2, ShieldAlert, Store, Tags, Trash2, Users, Wallet } from 'lucide-react';
 import { del, get, post, put } from '../api.js';
 import { useApp } from '../store.jsx';
 import { Clave, FilaVacia, Icono, Msg, Panel, useMsg, Head } from '../ui.jsx';
 import { Confirmar } from '../modales.jsx';
+import { ESTADO_IPASS, FuncionesIpass } from '../Evento.jsx';
 import { PERM, PIN_ROLES, ROL, ROLES, STOCK_BAJO } from '../util.js';
 
 const enc = encodeURIComponent;
+
+
+/* ---------- evento en uso ---------- */
+const VENCE = [['no', 'No vence: el saldo queda en la manilla'], ['cortesia', 'Vence solo el crédito incluido'], ['todo', 'Vence todo el saldo']];
+const aLocal = (t) => { if (!t) return ''; const d = new Date(t); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); };
+
+export function EventoConfig() {
+  const { D, accion, money } = useApp();
+  const ev = D.evento;
+  const [f, setF] = useState({ nombre: ev.nombre, lugar: ev.lugar || '', moneda: ev.moneda });
+  const [ve, setVe] = useState({ vence: ev.vence || 'no', venceEn: aLocal(ev.venceEn) });
+  const [asig, setAsig] = useState(null);
+  const [m1, , c1] = useMsg(), [m2, , c2] = useMsg(), [m3, , c3] = useMsg();
+  useEffect(() => { get(`eventos/${ev.id}/usuarios`).then(setAsig).catch(() => setAsig([])); }, [ev.id]);
+  const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
+  const pol = [['devolver', 'Devolver saldo'], ['mantener', 'Mantener saldo'], ['cerrar', 'Cerrar manilla']];
+  const operadores = D.usuarios.filter((u) => u.rol !== 'admin');
+  const marca = (id) => setAsig(asig.includes(id) ? asig.filter((x) => x !== id) : [...asig, id]);
+
+  return (
+    <div className="grid g2">
+      <div className="stack">
+        <Panel titulo="Datos del evento" icono={CalendarCog} sub={ev.ipass ? 'Nombre, lugar y fechas vienen de iPass y se cambian allá. La moneda y todo lo demás se configura aquí.' : 'Cada evento tiene su propia moneda, manillas, puntos, productos y reportes.'}>
+          <form className="form" onSubmit={(e) => { e.preventDefault(); c1(() => put(`eventos/${ev.id}`, f), '✓ Datos del evento guardados'); }}>
+            <div><label htmlFor="ev-n">Nombre</label><input id="ev-n" value={f.nombre} onChange={set('nombre')} maxLength={60} readOnly={!!ev.ipass} /></div>
+            <div className="row">
+              <div><label htmlFor="ev-l">Lugar</label><input id="ev-l" value={f.lugar} onChange={set('lugar')} maxLength={80} placeholder="Opcional" readOnly={!!ev.ipass} /></div>
+              <div style={{ flex: '0 1 100px' }}><label htmlFor="ev-m">Moneda</label><input id="ev-m" value={f.moneda} onChange={set('moneda')} maxLength={5} /></div>
+            </div>
+            <button className="btn primary">Guardar</button>
+            <Msg m={m1} />
+          </form>
+        </Panel>
+        {ev.ipass && (
+          <Panel titulo="Enlazado con iPass" icono={Link2} sub={`${ev.ipass.org ? 'Organizador: ' + ev.ipass.org + ' · ' : ''}Estado en iPass: ${ESTADO_IPASS[ev.ipass.estado] || ev.ipass.estado}${ev.ipass.sync ? ' · actualizado ' + new Date(ev.ipass.sync).toLocaleString('es-BO') : ''}`}>
+            {!ev.ipass.activo && <div className="msg warn" style={{ marginBottom: 10 }}>{ev.ipass.estado === 'CANCELLED' ? 'El evento se canceló en iPass.' : 'En iPass ya no tiene marcado «Usa cashless».'} Aquí se conserva todo: saldos, movimientos y reportes.</div>}
+            <FuncionesIpass ev={ev} />
+            <small className="muted" style={{ display: 'block', marginTop: 8 }}>Las entradas de este evento se canjean por manillas en Manillas → Canjear entrada iPass. Una entrada, una manilla.</small>
+          </Panel>
+        )}
+        <Panel titulo="Política de cierre de cuenta" sub="Qué puede hacer la caja cuando el cliente se va. El crédito incluido nunca se devuelve en dinero.">
+          <div className="stack" style={{ gap: 10 }}>
+            {pol.map(([k, l]) => <label key={k} className="chk"><input type="checkbox" checked={!!D.pol[k]} onChange={(e) => accion(() => put('config', { pol: { [k]: e.target.checked } })).catch(() => {})} />{l}</label>)}
+          </div>
+        </Panel>
+        <Panel titulo="Vencimiento del saldo" icono={Hourglass} sub="El saldo vencido queda como movimiento «Vencimiento» en cada manilla, con fecha y responsable.">
+          <form className="form" onSubmit={(e) => { e.preventDefault(); c2(() => put(`eventos/${ev.id}`, { vence: ve.vence, venceEn: ve.venceEn ? new Date(ve.venceEn).toISOString() : null }), '✓ Política de vencimiento guardada'); }}>
+            <div><label htmlFor="ev-v">Qué vence</label>
+              <select id="ev-v" value={ve.vence} onChange={(e) => setVe({ ...ve, vence: e.target.value })}>{VENCE.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></div>
+            {ve.vence !== 'no' && (
+              <div><label htmlFor="ev-f">Cuándo vence (opcional)</label><input id="ev-f" type="datetime-local" value={ve.venceEn} onChange={(e) => setVe({ ...ve, venceEn: e.target.value })} />
+                <small className="muted">Si no pones fecha, vence al cerrar el evento.</small></div>
+            )}
+            {ev.vencido && <div className="msg info">El saldo de este evento ya venció el {new Date(ev.vencido).toLocaleString('es-BO')}.</div>}
+            <button className="btn primary" disabled={!!ev.vencido}>Guardar</button>
+            <Msg m={m2} />
+          </form>
+        </Panel>
+      </div>
+      <div className="stack">
+        <Panel titulo="Operadores del evento" icono={Users} sub="Solo los operadores marcados pueden entrar a este evento. Los administradores entran a todos.">
+          {!asig ? <p className="muted">Cargando…</p> : (
+            <form className="form" onSubmit={(e) => { e.preventDefault(); c3(() => put(`eventos/${ev.id}/usuarios`, { ids: asig }), '✓ Operadores asignados'); }}>
+              <div className="stack" style={{ gap: 8 }}>
+                {operadores.length ? operadores.map((u) => (
+                  <label key={u.id} className="chk"><input type="checkbox" checked={asig.includes(u.id)} onChange={() => marca(u.id)} />{u.nombre} <span className="muted">· {ROL[u.rol]}</span></label>
+                )) : <span className="muted">No hay operadores. Créalos en Usuarios y permisos.</span>}
+              </div>
+              <button className="btn primary">Guardar operadores</button>
+              <Msg m={m3} />
+            </form>
+          )}
+        </Panel>
+        <Panel titulo="Resumen" sub={ev.fin ? 'Evento cerrado: solo consulta.' : 'Evento abierto.'}>
+          <table><tbody>
+            <tr><td>Saldo en manillas</td><td className="num">{money(D.resumen?.saldo || 0)}</td></tr>
+            <tr><td>De eso, crédito incluido</td><td className="num">{money(D.resumen?.cortesia || 0)}</td></tr>
+            <tr><td>Manillas registradas</td><td className="num">{Object.keys(D.manillas).length.toLocaleString('es-BO')}</td></tr>
+          </tbody></table>
+        </Panel>
+      </div>
+    </div>
+  );
+}
 
 /* ---------- puntos y productos ---------- */
 function Puntos() {
   const { D, money, accion, setModal } = useApp();
   const [nom, setNom] = useState('');
   const [pt, setPt] = useState('');
-  const [pn, setPn] = useState(''), [pp, setPp] = useState(''), [pr, setPr] = useState(false), [ps, setPs] = useState('');
+  const [pn, setPn] = useState(''), [pp, setPp] = useState(''), [pr, setPr] = useState(false), [ps, setPs] = useState(''), [pm, setPm] = useState('');
   const [m, , correr] = useMsg();
   const sel = D.puntos.includes(pt) ? pt : D.puntos[0] || '';
   const L = D.productos.filter((x) => x.punto === sel);
@@ -26,7 +111,7 @@ function Puntos() {
   const editar = (x) => setModal(<EditarProducto x={x} />);
 
   return (
-    <div className="grid g2">
+    <div className="stack">
       <section className="panel flush">
         <div className="ph"><h3>Puntos de consumo</h3></div>
         <form className="row" style={{ padding: '0 20px 14px' }} onSubmit={async (e) => { e.preventDefault(); if (!nom.trim()) return; try { await accion(() => post('puntos', { nombre: nom }), { ok: 'Punto agregado' }); setNom(''); } catch { /* aviso mostrado */ } }}>
@@ -34,16 +119,23 @@ function Puntos() {
           <button className="btn primary"><Plus />Agregar</button>
         </form>
         <div className="tbl"><table>
-          <thead><tr><th>Punto</th><th className="num">Productos</th><th className="num">Ventas</th><th /></tr></thead>
+          <thead><tr><th>Punto</th><th>Tipo</th><th>Estado</th><th>Operadores</th><th className="num">Productos</th><th className="num">Ventas</th><th /></tr></thead>
           <tbody>
-            {D.puntos.length ? D.puntos.map((p) => (
-              <tr key={p} style={p === sel ? { background: 'var(--accent-soft)' } : undefined}>
-                <td><button className="linkbtn" onClick={() => setPt(p)}>{p}</button></td>
-                <td className="num">{D.productos.filter((x) => x.punto === p).length}</td>
-                <td className="num">{money(ventas(p))}</td>
-                <td><div className="acts"><button className="btn sm" onClick={() => renombrar(p)}><Pencil />Renombrar</button><button className="btn sm danger" onClick={() => quitar(p)} aria-label={'Quitar ' + p}><Trash2 /></button></div></td>
-              </tr>
-            )) : <FilaVacia cols={4} titulo="Sin puntos de consumo" texto="Ej.: Barra 1, Comidas, Tienda." />}
+            {D.puntos.length ? D.puntos.map((p) => {
+              const i = (D.puntosInfo || []).find((x) => x.nombre === p) || { tipo: 'venta', abierto: true, operadores: [] };
+              const ops = i.operadores.map((id) => D.usuarios.find((u) => u.id === id)?.nombre).filter(Boolean);
+              return (
+                <tr key={p} style={p === sel ? { background: 'var(--accent-soft)' } : undefined}>
+                  <td><button className="linkbtn" onClick={() => setPt(p)}>{p}</button>{i.ubicacion && <><br /><small className="muted">{i.ubicacion}</small></>}</td>
+                  <td>{TIPO_PUNTO[i.tipo]}</td>
+                  <td>{i.abierto ? <span className="pill ok">Abierto</span> : <span className="pill warn">Cerrado</span>}</td>
+                  <td>{ops.length ? <small>{ops.join(', ')}</small> : <small className="muted">Todos</small>}</td>
+                  <td className="num">{D.productos.filter((x) => x.punto === p).length}</td>
+                  <td className="num">{money(ventas(p))}</td>
+                  <td><div className="acts"><button className="btn sm" onClick={() => setModal(<EditarPunto p={p} i={i} />)}><Settings2 />Ajustes</button><button className="btn sm" onClick={() => renombrar(p)} aria-label={'Renombrar ' + p}><Pencil /></button><button className="btn sm danger" onClick={() => quitar(p)} aria-label={'Quitar ' + p}><Trash2 /></button></div></td>
+                </tr>
+              );
+            }) : <FilaVacia cols={7} titulo="Sin puntos" texto="Ej.: Barra 1 (venta), Caja entrada (recarga), Canje (intercambio)." />}
           </tbody>
         </table></div>
       </section>
@@ -57,11 +149,12 @@ function Puntos() {
         </div>
         <form className="row" style={{ padding: '0 20px 14px' }} onSubmit={async (e) => {
           e.preventDefault();
-          if (await correr(() => post('productos', { punto: sel, nombre: pn, precio: pp, restringido: pr, stock: ps }), '✓ Producto agregado')) { setPn(''); setPp(''); setPr(false); setPs(''); }
+          if (await correr(() => post('productos', { punto: sel, nombre: pn, precio: pp, restringido: pr, stock: ps, stockMin: pm }), '✓ Producto agregado')) { setPn(''); setPp(''); setPr(false); setPs(''); setPm(''); }
         }}>
           <div><label htmlFor="pr-n">Producto</label><input id="pr-n" value={pn} onChange={(e) => setPn(e.target.value)} placeholder="Cerveza" /></div>
           <div style={{ flex: '0 1 110px' }}><label htmlFor="pr-p">Precio</label><input id="pr-p" type="number" min="0.01" step="0.01" value={pp} onChange={(e) => setPp(e.target.value)} /></div>
           <div style={{ flex: '0 1 100px' }}><label htmlFor="pr-s">Stock</label><input id="pr-s" type="number" min="0" step="1" value={ps} onChange={(e) => setPs(e.target.value)} placeholder="Sin control" /></div>
+          <div style={{ flex: '0 1 100px' }}><label htmlFor="pr-m">Avisar en</label><input id="pr-m" type="number" min="0" step="1" value={pm} onChange={(e) => setPm(e.target.value)} placeholder="Mínimo" disabled={ps === ''} /></div>
           <label className="chk" style={{ marginBottom: 11 }}><input type="checkbox" checked={pr} onChange={(e) => setPr(e.target.checked)} />Restringido</label>
           <button className="btn primary" disabled={!sel}><Plus />Agregar</button>
         </form>
@@ -73,7 +166,8 @@ function Puntos() {
               <tr key={x.id}>
                 <td>{x.nombre} {x.restringido && <span className="pill bad">Restringido</span>}</td>
                 <td className="num">{money(x.precio)}</td>
-                <td className="num">{x.stock == null ? <span className="muted">—</span> : <span className={'pill ' + (x.stock === 0 ? 'bad' : x.stock <= STOCK_BAJO ? 'warn' : 'ok')}>{x.stock === 0 ? 'Agotado' : x.stock.toLocaleString('es-BO')}</span>}</td>
+                <td className="num">{x.stock == null ? <span className="muted">—</span> : <span className={'pill ' + (x.stock === 0 ? 'bad' : x.stock <= (x.stockMin ?? STOCK_BAJO) ? 'warn' : 'ok')}>{x.stock === 0 ? 'Agotado' : x.stock.toLocaleString('es-BO')}</span>}
+                  {x.stockMin != null && <><br /><small className="muted">avisa en {x.stockMin}</small></>}</td>
                 <td><div className="acts"><button className="btn sm" onClick={() => editar(x)}><Pencil />Editar</button>
                   <button className="btn sm danger" aria-label={'Quitar ' + x.nombre} onClick={() => accion(() => del(`productos/${x.id}`), { ok: 'Producto quitado' }).catch(() => {})}><Trash2 /></button></div></td>
               </tr>
@@ -85,13 +179,64 @@ function Puntos() {
   );
 }
 
+const TIPO_PUNTO = { venta: 'Venta', recarga: 'Recarga', devolucion: 'Devolución', canje: 'Intercambio (canje)', control: 'Control (consulta)' };
+const AYUDA_PUNTO = {
+  venta: 'Barra, comida o tienda: cobra con la manilla.',
+  recarga: 'Caja donde se carga saldo.',
+  devolucion: 'Donde se devuelve el saldo al cerrar la cuenta.',
+  canje: 'Donde se cambia la entrada (iPass) por la manilla.',
+  control: 'Solo consulta saldo y valida la manilla.',
+};
+function EditarPunto({ p, i }) {
+  const { D, accion, setModal } = useApp();
+  const [f, setF] = useState({ tipo: i.tipo, ubicacion: i.ubicacion || '', abierto: i.abierto });
+  const [ops, setOps] = useState(i.operadores);
+  const [err, setErr] = useState('');
+  const candidatos = D.usuarios.filter((u) => u.rol !== 'admin');
+  const guardar = async (e) => {
+    e.preventDefault();
+    try {
+      await accion(async () => {
+        await put(`puntos/${enc(p)}/datos`, f);
+        await put(`puntos/${enc(p)}/operadores`, { ids: ops });
+      }, { ok: `Punto «${p}» guardado`, silencio: true });
+      setModal(null);
+    } catch (z) { setErr(z.message); }
+  };
+  return (
+    <form className="dialog sm" onSubmit={guardar}>
+      <header><h4>Punto «{p}»</h4></header>
+      <div className="body form">
+        <div><label htmlFor="ep-t">Tipo de punto</label>
+          <select id="ep-t" value={f.tipo} onChange={(e) => setF({ ...f, tipo: e.target.value })}>{Object.entries(TIPO_PUNTO).map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
+          <small className="muted">{AYUDA_PUNTO[f.tipo]}</small></div>
+        <div><label htmlFor="ep-u">Ubicación (opcional)</label><input id="ep-u" value={f.ubicacion} onChange={(e) => setF({ ...f, ubicacion: e.target.value })} maxLength={80} placeholder="Ej.: Escenario norte, junto a baños" /></div>
+        <label className="chk"><input type="checkbox" checked={f.abierto} onChange={(e) => setF({ ...f, abierto: e.target.checked })} />Abierto (un punto cerrado no puede operar)</label>
+        <div>
+          <label>Operadores de este punto</label>
+          <small className="muted" style={{ display: 'block', marginBottom: 6 }}>Si marcas operadores, solo ellos trabajan aquí (y ellos solo en sus puntos). Sin marcar: cualquiera del evento.</small>
+          <div className="stack" style={{ gap: 6, maxHeight: 200, overflow: 'auto' }}>
+            {candidatos.length ? candidatos.map((u) => (
+              <label key={u.id} className="chk"><input type="checkbox" checked={ops.includes(u.id)} onChange={() => setOps(ops.includes(u.id) ? ops.filter((x) => x !== u.id) : [...ops, u.id])} />
+                {u.nombre} <span className="muted">· {ROL[u.rol]}{u.equipo ? ' · ' + u.equipo : ''}</span></label>
+            )) : <span className="muted">No hay operadores.</span>}
+          </div>
+        </div>
+        {err && <div className="msg err">{err}</div>}
+      </div>
+      <footer><button type="button" className="btn" onClick={() => setModal(null)}>Cancelar</button><button className="btn primary">Guardar</button></footer>
+    </form>
+  );
+}
+
 function EditarProducto({ x }) {
   const { accion, setModal } = useApp();
   const [n, setN] = useState(x.nombre), [p, setP] = useState(String(x.precio)), [r, setR] = useState(x.restringido), [s, setS] = useState(x.stock == null ? '' : String(x.stock));
+  const [mn, setMn] = useState(x.stockMin == null ? '' : String(x.stockMin));
   const [err, setErr] = useState('');
   const guardar = async (e) => {
     e.preventDefault();
-    try { await accion(() => put(`productos/${x.id}`, { nombre: n, precio: p, restringido: r, stock: s }), { ok: 'Producto actualizado', silencio: true }); setModal(null); }
+    try { await accion(() => put(`productos/${x.id}`, { nombre: n, precio: p, restringido: r, stock: s, stockMin: s === '' ? '' : mn }), { ok: 'Producto actualizado', silencio: true }); setModal(null); }
     catch (z) { setErr(z.message); }
   };
   return (
@@ -102,6 +247,8 @@ function EditarProducto({ x }) {
         <div><label htmlFor="ep-p">Precio</label><input id="ep-p" type="number" min="0.01" step="0.01" value={p} onChange={(e) => setP(e.target.value)} /></div>
         <div><label htmlFor="ep-s">Stock disponible</label><input id="ep-s" type="number" min="0" step="1" value={s} onChange={(e) => setS(e.target.value)} placeholder="Vacío = sin control de stock" />
           <small className="muted">Se descuenta con cada cobro y vuelve si el cobro se anula.</small></div>
+        {s !== '' && <div><label htmlFor="ep-m">Avisar cuando queden (mínimo)</label><input id="ep-m" type="number" min="0" step="1" value={mn} onChange={(e) => setMn(e.target.value)} placeholder="Ej.: 10" />
+          <small className="muted">Al llegar a este número aparece una alerta en Inicio y en el punto de venta.</small></div>}
         <label className="chk"><input type="checkbox" checked={r} onChange={(e) => setR(e.target.checked)} />Restringido (no se vende a tipos de cliente con restricción)</label>
         {err && <div className="msg err">{err}</div>}
       </div>
@@ -149,18 +296,96 @@ function UsuarioForm({ u }) {
   );
 }
 
+// Carga masiva de operadores: plantilla, vista previa con errores por fila y alta todo o nada.
+function ImportarOperadores() {
+  const { D, cargar, setModal } = useApp();
+  const [archivo, setArchivo] = useState(null), [nombre, setNombre] = useState('');
+  const [R, setR] = useState(null), [err, setErr] = useState(''), [busy, setBusy] = useState(false);
+  const leerArchivo = (f) => {
+    if (!f) return;
+    if (!/\.xlsx$/i.test(f.name)) { setErr('Sube un archivo .xlsx (Excel).'); return; }
+    if (f.size > 5 * 1024 * 1024) { setErr('El archivo pesa más de 5 MB.'); return; }
+    const rd = new FileReader();
+    rd.onload = () => { setArchivo(String(rd.result).split(',')[1]); setNombre(f.name); setR(null); setErr(''); };
+    rd.readAsDataURL(f);
+  };
+  const enviar = async (confirmar) => {
+    setBusy(true); setErr('');
+    try {
+      const r = await post('usuarios/importar', { archivo, confirmar });
+      setR(r);
+      if (r.creados) await cargar();
+    } catch (z) { setErr(z.message); }
+    setBusy(false);
+  };
+  const bajarCredenciales = () => {
+    const q = (v) => { v = String(v ?? ''); return /[";\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
+    const filas = [['Nombre', 'Perfil', 'Punto', 'Equipo', 'Clave generada']].concat(R.credenciales.map((c) => [c.nombre, ROL[c.rol], c.punto, c.equipo, c.clave || '(la del Excel)']));
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(['﻿' + filas.map((x) => x.map(q).join(';')).join('\r\n')], { type: 'text/csv;charset=utf-8' }));
+    a.download = 'credenciales-operadores.csv'; document.body.appendChild(a); a.click(); a.remove();
+  };
+  return (
+    <div className="dialog" style={{ maxWidth: 760, width: '100%' }}>
+      <header><div><h4>Importar operadores desde Excel</h4><div className="muted">Quedan asignados al evento «{D.evento?.nombre}» y, si indicas punto, a ese punto.</div></div></header>
+      <div className="body form">
+        {!R?.creados && (
+          <>
+            <ol className="muted" style={{ margin: 0, paddingLeft: 18 }}>
+              <li>Descarga la <a href="/api/usuarios/plantilla">plantilla de Excel</a> y llénala (una fila por operador).</li>
+              <li>Súbela aquí y revisa la vista previa.</li>
+              <li>Confirma: se crean todos o ninguno.</li>
+            </ol>
+            <div className="row">
+              <div><label htmlFor="im-f">Archivo .xlsx</label><input id="im-f" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(e) => leerArchivo(e.target.files[0])} /></div>
+              <button type="button" className="btn" disabled={!archivo || busy} onClick={() => enviar(false)}>Vista previa</button>
+            </div>
+            {nombre && <small className="muted">{nombre}</small>}
+          </>
+        )}
+        {R && (
+          <>
+            {R.creados ? <div className="msg ok">✓ {R.creados} operadores creados. Descarga sus credenciales: las claves generadas no se vuelven a mostrar.</div>
+              : R.conError ? <div className="msg err">{R.conError} fila(s) con error. Corrige el Excel y vuelve a subirlo: no se creó nada.</div>
+                : <div className="msg info">{R.filas.length} operadores listos para crear.</div>}
+            <div className="tbl" style={{ maxHeight: 300, overflow: 'auto' }}><table>
+              <thead><tr><th>Fila</th><th>Nombre</th><th>Perfil</th><th>Punto</th><th>Equipo</th><th>Clave</th><th>Estado</th></tr></thead>
+              <tbody>{R.filas.map((f) => (
+                <tr key={f.fila}>
+                  <td className="muted">{f.fila}</td><td>{f.nombre || '—'}</td><td>{ROL[f.rol] || f.rol || '—'}</td><td>{f.punto || '—'}</td><td>{f.equipo || '—'}</td>
+                  <td className="muted">{f.generada ? 'Se genera' : 'Del Excel'}</td>
+                  <td>{f.errores.length ? <span className="pill bad" title={f.errores.join(' · ')}>{f.errores.join(' · ')}</span> : <span className="pill ok">OK</span>}</td>
+                </tr>
+              ))}</tbody>
+            </table></div>
+          </>
+        )}
+        {err && <div className="msg err">{err}</div>}
+      </div>
+      <footer>
+        <button type="button" className="btn" onClick={() => setModal(null)}>{R?.creados ? 'Cerrar' : 'Cancelar'}</button>
+        {R?.creados ? <button type="button" className="btn primary" onClick={bajarCredenciales}><Download />Descargar credenciales</button>
+          : <button type="button" className="btn primary" disabled={!R || R.conError > 0 || busy} onClick={() => enviar(true)}>Crear {R && !R.conError ? R.filas.length : ''} operadores</button>}
+      </footer>
+    </div>
+  );
+}
+
 function Usuarios() {
   const { D, accion, setModal } = useApp();
   return (
     <div className="stack">
       <section className="panel flush">
-        <div className="ph"><h3>Usuarios</h3><button className="btn primary" onClick={() => setModal(<UsuarioForm />)}><Plus />Nuevo usuario</button></div>
+        <div className="ph"><h3>Usuarios</h3><div className="acts">
+          <button className="btn" onClick={() => setModal(<ImportarOperadores />)}><FileUp />Importar desde Excel</button>
+          <button className="btn primary" onClick={() => setModal(<UsuarioForm />)}><Plus />Nuevo usuario</button></div></div>
         <div className="tbl"><table>
-          <thead><tr><th>Nombre</th><th>Perfil</th><th>Acceso</th><th>Ingresa con</th><th /></tr></thead>
+          <thead><tr><th>Nombre</th><th>Perfil</th><th>Equipo</th><th>Acceso</th><th>Ingresa con</th><th /></tr></thead>
           <tbody>
             {D.usuarios.map((u) => (
               <tr key={u.id}>
-                <td><strong>{u.nombre}</strong></td><td>{ROL[u.rol]}</td>
+                <td><strong>{u.nombre}</strong>{(u.doc || u.tel) && <><br /><small className="muted">{[u.doc, u.tel].filter(Boolean).join(' · ')}</small></>}</td><td>{ROL[u.rol]}</td>
+                <td>{u.equipo || <span className="muted">—</span>}</td>
                 <td>{u.bloqueado ? <span className="pill bad">Bloqueado</span> : u.activo ? <span className="pill ok">Activo</span> : <span className="pill warn">Sin clave</span>}</td>
                 <td className="muted">{PIN_ROLES.includes(u.rol) ? 'PIN' : 'Contraseña'}</td>
                 <td><div className="acts">
@@ -186,15 +411,16 @@ function Usuarios() {
 /* ---------- tipos y límites ---------- */
 function FilaTipo({ t }) {
   const { accion, money, setModal } = useApp();
-  const [tope, setTope] = useState(t.tope ? String(t.tope) : ''), [r, setR] = useState(t.restringido);
-  const cambio = (tope || '0') !== String(t.tope || 0) || r !== t.restringido;
+  const [tope, setTope] = useState(t.tope ? String(t.tope) : ''), [r, setR] = useState(t.restringido), [cr, setCr] = useState(t.credito ? String(t.credito) : '');
+  const cambio = (tope || '0') !== String(t.tope || 0) || r !== t.restringido || (cr || '0') !== String(t.credito || 0);
   return (
     <tr>
       <td><strong>{t.nombre}</strong></td>
       <td><input className="mini-in" type="number" min="0" step="0.01" value={tope} onChange={(e) => setTope(e.target.value)} placeholder="Sin límite" aria-label={'Tope diario de ' + t.nombre} /></td>
       <td><label className="chk"><input type="checkbox" checked={r} onChange={(e) => setR(e.target.checked)} />{r ? 'Sí' : 'No'}</label></td>
+      <td><input className="mini-in" type="number" min="0" step="0.01" value={cr} onChange={(e) => setCr(e.target.value)} placeholder="Sin crédito" aria-label={'Crédito incluido de ' + t.nombre} /></td>
       <td><div className="acts">
-        <button className="btn sm primary" disabled={!cambio} onClick={() => accion(() => put(`tipos/${enc(t.nombre)}/reglas`, { tope, restringido: r }), { ok: `Reglas de ${t.nombre} guardadas${+tope ? ' · tope ' + money(+tope) : ''}` }).catch(() => {})}>Guardar</button>
+        <button className="btn sm primary" disabled={!cambio} onClick={() => accion(() => put(`tipos/${enc(t.nombre)}/reglas`, { tope, restringido: r, credito: cr }), { ok: `Reglas de ${t.nombre} guardadas${+tope ? ' · tope ' + money(+tope) : ''}` }).catch(() => {})}>Guardar</button>
         <button className="btn sm" onClick={() => setModal(<Confirmar titulo={`Renombrar ${t.nombre}`} campo={{ label: 'Nuevo nombre' }} boton="Guardar" onSi={(v) => accion(() => put(`tipos/${enc(t.nombre)}`, { nombre: v }), { ok: 'Tipo renombrado', silencio: true })} />)}><Pencil /></button>
         <button className="btn sm danger" aria-label={'Quitar ' + t.nombre} onClick={() => accion(() => del(`tipos/${enc(t.nombre)}`), { ok: 'Tipo quitado' }).catch(() => {})}><Trash2 /></button>
       </div></td>
@@ -211,14 +437,14 @@ function Tipos() {
     <div className="grid g-side">
       <section className="panel flush">
         <div className="ph"><h3>Tipos de cliente</h3></div>
-        <p className="muted" style={{ margin: '-6px 20px 12px', fontSize: 13.5 }}>Tope diario: lo máximo que puede gastar por día. Restringido: no puede comprar productos marcados como restringidos (p. ej. menores de edad).</p>
+        <p className="muted" style={{ margin: '-6px 20px 12px', fontSize: 13.5 }}>Tope diario: lo máximo que puede gastar por día. Restringido: no puede comprar productos marcados como restringidos (p. ej. menores de edad). Crédito incluido: saldo de cortesía que recibe al activar la manilla (se gasta primero y no se devuelve en dinero).</p>
         <form className="row" style={{ padding: '0 20px 14px' }} onSubmit={async (e) => { e.preventDefault(); if (!nom.trim()) return; try { await accion(() => post('tipos', { nombre: nom }), { ok: 'Tipo agregado' }); setNom(''); } catch { /* aviso */ } }}>
           <div><input value={nom} onChange={(e) => setNom(e.target.value)} placeholder="Ej.: General, VIP, Menor de edad" aria-label="Nuevo tipo" /></div>
           <button className="btn primary"><Plus />Agregar</button>
         </form>
         <div className="tbl"><table>
-          <thead><tr><th>Tipo</th><th>Tope diario</th><th>Restringido</th><th /></tr></thead>
-          <tbody>{(D.tiposInfo || []).length ? D.tiposInfo.map((t) => <FilaTipo key={t.nombre + t.tope + t.restringido} t={t} />) : <FilaVacia cols={4} titulo="Sin tipos de cliente" texto="Ej.: General, VIP, Menor de edad." />}</tbody>
+          <thead><tr><th>Tipo</th><th>Tope diario</th><th>Restringido</th><th>Crédito incluido</th><th /></tr></thead>
+          <tbody>{(D.tiposInfo || []).length ? D.tiposInfo.map((t) => <FilaTipo key={t.nombre + t.tope + t.restringido + t.credito} t={t} />) : <FilaVacia cols={5} titulo="Sin tipos de cliente" texto="Ej.: General, VIP, Menor de edad." />}</tbody>
         </table></div>
       </section>
       <Panel titulo="Monto máximo por cobro" icono={ShieldAlert} sub="Evita errores de digitación grandes. Déjalo vacío para no limitar.">
@@ -305,44 +531,62 @@ function Marca() {
 }
 
 /* ---------- general y datos ---------- */
+// Conexión con la ticketera iPass: estado y sincronización manual.
+export function ConexionIpass() {
+  const { cargar } = useApp();
+  const [st, setSt] = useState(null);
+  const [m, , correr] = useMsg();
+  const leer = () => get('integracion/ipass').then(setSt).catch(() => setSt({ error: true }));
+  useEffect(() => { leer(); }, []);
+  const sincronizar = async () => {
+    const r = await correr(() => post('integracion/ipass/sincronizar'),
+      (r) => `✓ Sincronizado: ${r.creado} evento(s) nuevo(s), ${r.actualizado} actualizado(s), ${r['sin cambios']} sin cambios${r.errores ? `, ${r.errores} con error` : ''}.`);
+    if (r) { await cargar(); leer(); }
+  };
+  return (
+    <Panel titulo="Conexión con iPass" icono={Link2} sub="Los eventos de iPass que tienen marcado «Usa cashless» aparecen aquí solos. También puedes crear eventos propios (sin iPass).">
+      {!st ? <p className="muted">Cargando…</p> : st.error ? <p className="muted">No se pudo leer el estado.</p> : (
+        <div className="stack" style={{ gap: 10 }}>
+          <div>
+            {st.configurado ? <span className="pill ok">Conectado{st.host ? ' a ' + st.host : ''}</span> : <span className="pill warn">Sin configurar</span>}
+            <span className="muted" style={{ marginLeft: 8 }}>{st.eventos} evento(s) de iPass{st.ultima ? ' · último cambio ' + new Date(st.ultima).toLocaleString('es-BO') : ''}</span>
+          </div>
+          {st.configurado
+            ? <div><button className="btn" onClick={sincronizar}><RefreshCw />Sincronizar con iPass</button></div>
+            : <small className="muted">Falta definir IPASS_URL e IPASS_SECRET en el servidor (Coolify). Ver docs/integracion-ipass.md.</small>}
+          <Msg m={m} />
+        </div>
+      )}
+    </Panel>
+  );
+}
+
 function General() {
   const { D, accion, setModal } = useApp();
-  const [mon, setMon] = useState(D.moneda);
   const [rubros, setRubros] = useState([]), [rubro, setRubro] = useState('evento');
   const [mDemo, , correrDemo] = useMsg();
   useEffect(() => { get('demo/rubros').then(setRubros).catch(() => {}); }, []);
-  const vacio = !Object.keys(D.manillas).length && !D.movs.length && !D.puntos.length && !D.evento;
-  const pol = [['devolver', 'Devolver saldo'], ['mantener', 'Mantener saldo'], ['cerrar', 'Cerrar manilla']];
+  const vacio = !Object.keys(D.manillas).length && !D.movs.length && !D.puntos.length && !D.evento?.fin;
 
   return (
     <div className="grid g2">
       <div className="stack">
-        <Panel titulo="Moneda" icono={Settings2}>
-          <form className="row" style={{ marginTop: 10 }} onSubmit={(e) => { e.preventDefault(); accion(() => put('config', { moneda: mon.trim() || 'Bs' }), { ok: 'Moneda guardada' }).catch(() => {}); }}>
-            <div><input value={mon} onChange={(e) => setMon(e.target.value)} maxLength={5} aria-label="Moneda" /></div>
-            <button className="btn primary">Guardar</button>
-          </form>
-        </Panel>
-        <Panel titulo="Política de cierre de cuenta" sub="Qué puede hacer la caja cuando el cliente se va.">
-          <div className="stack" style={{ gap: 10 }}>
-            {pol.map(([k, l]) => <label key={k} className="chk"><input type="checkbox" checked={!!D.pol[k]} onChange={(e) => accion(() => put('config', { pol: { [k]: e.target.checked } })).catch(() => {})} />{l}</label>)}
-          </div>
-        </Panel>
-      </div>
-      <div className="stack">
         {vacio && (
-          <Panel titulo="Datos de demostración" icono={Database} sub="Carga puntos, productos, manillas y ventas de ejemplo según el rubro para presentar el sistema.">
+          <Panel titulo="Datos de demostración" icono={Database} sub={`Carga puntos, productos, manillas y ventas de ejemplo en «${D.evento?.nombre}» (debe estar vacío) para presentar el sistema.`}>
             <div className="row">
               <div><select value={rubro} onChange={(e) => setRubro(e.target.value)} aria-label="Rubro">{rubros.map((x) => <option key={x.id} value={x.id}>{x.nombre}</option>)}</select></div>
-              <button className="btn primary" onClick={() => correrDemo(() => post('demo', { rubro }), (r) => `✓ Demo de ${r.rubro} cargada: ${r.manillas} manillas (${r.activas} activas), ${r.puntos} puntos con productos, ${r.eventos} eventos y ${r.movimientos} movimientos.`)}>Cargar demo</button>
+              <button className="btn primary" onClick={() => correrDemo(() => post('demo', { rubro }), (r) => `✓ Demo de ${r.rubro} cargada: ${r.manillas} manillas (${r.activas} activas), ${r.puntos} puntos con productos, ${r.jornadas} jornadas y ${r.movimientos} movimientos.`)}>Cargar demo</button>
             </div>
             <div style={{ marginTop: 10 }}><Msg m={mDemo} /></div>
           </Panel>
         )}
-        <Panel titulo="Respaldo" icono={Download} sub="Descarga todos los datos en un archivo (sin contraseñas). Guárdalo en un lugar seguro.">
+        {!vacio && <Panel titulo="Datos de demostración" icono={Database} sub="Para cargar la demo, crea un evento nuevo vacío desde Inicio → Nuevo evento." />}
+      </div>
+      <div className="stack">
+        <Panel titulo="Respaldo" icono={Download} sub="Descarga todos los datos de todos los eventos en un archivo (sin contraseñas). Guárdalo en un lugar seguro.">
           <a className="btn" href="/api/respaldo"><Download />Descargar respaldo</a>
         </Panel>
-        <Panel titulo="Borrar todos los datos" icono={Trash2} className="danger-zone" sub="Borra manillas, movimientos, puntos, productos, tipos, métodos, turnos y la marca. Los usuarios principales se conservan.">
+        <Panel titulo="Borrar todos los datos" icono={Trash2} className="danger-zone" sub="Borra TODOS los eventos con sus manillas, movimientos, puntos, productos, tipos, métodos y turnos, y la marca. Queda un evento vacío. Los usuarios principales se conservan.">
           <button className="btn danger" onClick={() => setModal(<Confirmar titulo="¿Borrar todos los datos?" texto="Se borran manillas, movimientos, configuración y marca. No se puede deshacer." campo={{ label: 'Escribe BORRAR para confirmar' }} boton="Sí, borrar todo" peligro
             onSi={async (v) => { if (v.trim().toUpperCase() !== 'BORRAR') throw new Error('Escribe BORRAR para confirmar.'); await accion(() => post('reset'), { ok: 'Datos borrados', silencio: true }); }} />)}><Trash2 />Borrar todos los datos</button>
         </Panel>
@@ -362,12 +606,12 @@ export default function Config() {
   const P = TABS.find((x) => x[0] === t)[3];
   return (
     <>
-      <Head titulo="Configuración" sub="Puntos de venta, usuarios, reglas y la identidad de tu negocio." />
+      <Head titulo="Configuración" sub={`Evento «${D.evento?.nombre}»: puntos, productos, reglas y operadores. Usuarios y marca son generales.`} />
       <div className="subnav" role="tablist">
         {TABS.map(([k, l, I]) => <button key={k} role="tab" aria-selected={t === k} onClick={() => setT(k)}><I />{l}</button>)}
       </div>
       {/* El formulario de marca se rearma si la marca cambia en el servidor (p. ej. al borrar todo). */}
-      <P key={t === 'marca' ? JSON.stringify(D.marca) : t === 'general' ? D.moneda : t} />
+      <P key={(t === 'marca' ? JSON.stringify(D.marca) : t) + '-' + D.evento?.id} />
     </>
   );
 }

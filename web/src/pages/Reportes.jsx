@@ -4,13 +4,12 @@ import { get, post } from '../api.js';
 import { useApp } from '../store.jsx';
 import { FilaVacia, Head } from '../ui.jsx';
 import { CodLink, Confirmar } from '../modales.jsx';
+import { useCambiarEvento } from '../Evento.jsx';
 import { fechaHora } from '../util.js';
 
 function Movimientos({ filtro }) {
   const { D, yo, money, accion, setModal, toast } = useApp();
-  const [f, setF] = useState({ fecha: '', punto: '', op: '', tipo: '', evento: '', ...filtro });
-  const [evs, setEvs] = useState([]);
-  useEffect(() => { get('eventos').then(setEvs).catch(() => {}); }, []);
+  const [f, setF] = useState({ fecha: '', punto: '', op: '', tipo: '', ...filtro });
   const [R, setR] = useState(null);
   const n = useRef(0);
   const firma = D.resumen?.n; // vuelve a consultar cuando hay movimientos nuevos
@@ -35,7 +34,7 @@ function Movimientos({ filtro }) {
     }));
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob(['﻿' + filas.map((x) => x.map(q).join(';')).join('\r\n')], { type: 'text/csv;charset=utf-8' }));
-    a.download = 'movimientos-' + (f.fecha || new Date().toISOString().slice(0, 10)) + '.csv';
+    a.download = 'movimientos-' + (D.evento?.nombre || 'evento').replace(/[^\w-]+/g, '_') + '-' + (f.fecha || new Date().toISOString().slice(0, 10)) + '.csv';
     document.body.appendChild(a); a.click(); a.remove();
     toast('Exportados ' + L.length + ' movimientos');
   };
@@ -52,19 +51,19 @@ function Movimientos({ filtro }) {
     <>
       <div className="panel" style={{ marginBottom: 16 }}>
         <div className="row">
-          {evs.length > 0 && <div><label htmlFor="r-e">Evento</label><select id="r-e" value={f.evento} onChange={set('evento')}><option value="">Todos</option>{evs.map((e) => <option key={e.id} value={e.id}>{e.nombre}{e.fin ? '' : ' (abierto)'}</option>)}</select></div>}
           <div><label htmlFor="r-f">Fecha</label><input id="r-f" type="date" value={f.fecha} onChange={set('fecha')} /></div>
           <div><label htmlFor="r-p">Punto</label><select id="r-p" value={f.punto} onChange={set('punto')}><option value="">Todos</option>{(D.resumen?.puntosMov || []).map((x) => <option key={x}>{x}</option>)}</select></div>
           <div><label htmlFor="r-o">Operador</label><select id="r-o" value={f.op} onChange={set('op')}><option value="">Todos</option>{(D.resumen?.ops || []).map((x) => <option key={x}>{x}</option>)}</select></div>
-          <div><label htmlFor="r-t">Tipo</label><select id="r-t" value={f.tipo} onChange={set('tipo')}><option value="">Todos</option>{['Recarga', 'Cobro', 'Anulación', 'Devolución', 'Traspaso'].map((x) => <option key={x}>{x}</option>)}</select></div>
+          <div><label htmlFor="r-t">Tipo</label><select id="r-t" value={f.tipo} onChange={set('tipo')}><option value="">Todos</option>{['Recarga', 'Cobro', 'Anulación', 'Devolución', 'Traspaso', 'Ajuste', 'Crédito', 'Vencimiento'].map((x) => <option key={x}>{x}</option>)}</select></div>
           <div style={{ flex: '0 0 auto', display: 'flex', gap: 8 }}>
-            <button className="btn" onClick={csv}><FileDown />Excel (CSV)</button>
+            <a className="btn primary" href={'/api/reporte.xlsx' + (f.fecha ? '?fecha=' + f.fecha : '')} title="Resumen, movimientos, medios de pago, productos, puntos, operadores, devoluciones y conciliación"><FileDown />Excel completo</a>
+            <button className="btn" onClick={csv}>CSV</button>
             <a className="btn" href={'/jornada.html' + (f.fecha ? '?fecha=' + f.fecha : '')} target="_blank" rel="noreferrer"><Printer />Cierre de jornada</a>
           </div>
         </div>
       </div>
       <div className="kpis">
-        {[['Movimientos', (R?.total || 0).toLocaleString('es-BO')], ['Recargas', money(sum('Recarga'))], ['Cobros', money(sum('Cobro'))], ['Anulaciones', money(sum('Anulación'))], ['Devoluciones', money(sum('Devolución'))]]
+        {[['Movimientos', (R?.total || 0).toLocaleString('es-BO')], ['Recargas', money(sum('Recarga'))], ['Cobros', money(sum('Cobro'))], ['Anulaciones', money(sum('Anulación'))], ['Devoluciones', money(sum('Devolución'))], ['Ajustes', money(sum('Ajuste'))], ['Crédito incluido', money(sum('Crédito'))], ['Vencido', money(sum('Vencimiento'))]]
           .map(([a, b]) => <div className="kpi" key={a}><span>{a}</span><b>{b}</b></div>)}
       </div>
       <section className="panel flush">
@@ -116,32 +115,67 @@ function Turnos() {
   );
 }
 
-function Eventos({ verMovs }) {
+function Eventos() {
   const { money, D } = useApp();
+  const cambiar = useCambiarEvento();
   const [L, setL] = useState(null);
   const firma = D.resumen?.n;
   useEffect(() => { get('eventos').then(setL).catch(() => setL([])); }, [firma, D.evento?.id]);
   return (
     <section className="panel flush">
-      <div className="ph"><h3><CalendarRange size={17} style={{ verticalAlign: -3, marginRight: 6 }} />Eventos</h3><span className="muted">Abre y cierra eventos desde Inicio</span></div>
+      <div className="ph"><h3><CalendarRange size={17} style={{ verticalAlign: -3, marginRight: 6 }} />Eventos</h3><span className="muted">Crea y cierra eventos desde Inicio. Cada evento tiene sus reportes propios.</span></div>
       <div className="tbl">
         <table>
-          <thead><tr><th>Evento</th><th>Inicio</th><th>Cierre</th><th className="num">Manillas</th><th className="num">Recargas</th><th className="num">Ventas netas</th><th className="num">Cobros</th><th className="num">Devoluciones</th><th /></tr></thead>
+          <thead><tr><th>Evento</th><th>Inicio</th><th>Cierre</th><th className="num">Manillas</th><th className="num">Recargas</th><th className="num">Ventas netas</th><th className="num">Cobros</th><th className="num">Devoluciones</th><th className="num">Saldo</th><th /></tr></thead>
           <tbody>
-            {!L ? <FilaVacia cols={9} titulo="Cargando…" /> : L.length ? L.map((e) => (
+            {!L ? <FilaVacia cols={10} titulo="Cargando…" /> : L.length ? L.map((e) => (
               <tr key={e.id}>
-                <td><strong>{e.nombre}</strong></td><td>{fechaHora(e.inicio)}</td>
+                <td><strong>{e.nombre}</strong>{e.lugar && <><br /><small className="muted">{e.lugar}</small></>}</td><td>{fechaHora(e.inicio)}</td>
                 <td>{e.fin ? fechaHora(e.fin) : <span className="pill ok">Abierto</span>}</td>
                 <td className="num">{e.manillas.toLocaleString('es-BO')}</td>
                 <td className="num">{money(e.rec)}</td><td className="num"><strong>{money(e.ventas)}</strong></td>
-                <td className="num">{e.nCobros.toLocaleString('es-BO')}</td><td className="num">{money(e.dev)}</td>
-                <td><button className="btn sm" onClick={() => verMovs(e.id)}>Ver movimientos</button></td>
+                <td className="num">{e.nCobros.toLocaleString('es-BO')}</td><td className="num">{money(e.dev)}</td><td className="num">{money(e.saldo)}</td>
+                <td>{e.id === D.evento?.id ? <span className="pill acc">En uso</span> : <button className="btn sm" onClick={() => cambiar(e.id)}>Trabajar en este</button>}</td>
               </tr>
-            )) : <FilaVacia cols={9} titulo="Sin eventos todavía" texto="Un administrador o supervisor abre el evento desde Inicio; todo lo que se mueve queda asociado a él." />}
+            )) : <FilaVacia cols={10} titulo="Sin eventos todavía" />}
           </tbody>
         </table>
       </div>
     </section>
+  );
+}
+
+// Conciliación: cada manilla debe tener un saldo igual a la suma de sus movimientos.
+function Conciliacion() {
+  const { D, money } = useApp();
+  const [C, setC] = useState(null), [n, setN] = useState(0);
+  useEffect(() => { setC(null); get('conciliacion').then(setC).catch((e) => setC({ error: e.message })); }, [n, D.evento?.id]);
+  if (!C) return <div className="panel"><p className="muted">Revisando manilla por manilla…</p></div>;
+  if (C.error) return <div className="panel"><div className="msg err">{C.error}</div></div>;
+  return (
+    <div className="stack">
+      <div className={'panel concil ' + (C.ok ? 'ok' : 'bad')}>
+        <ShieldCheck size={28} />
+        <div>
+          <b>{C.ok ? 'Todo cuadra' : `${C.diferencias.length} manilla(s) no cuadran`}</b>
+          <span className="muted">{C.revisadas.toLocaleString('es-BO')} manillas revisadas ({C.conMovimientos.toLocaleString('es-BO')} con movimientos) · saldo total {money(C.saldoTotal)} · suma de movimientos {money(C.sumaMovimientos)}</span>
+        </div>
+        <button className="btn" onClick={() => setN(n + 1)}>Volver a revisar</button>
+      </div>
+      {!C.ok && (
+        <section className="panel flush">
+          <div className="ph"><h3>Diferencias</h3><span className="muted">Revisa sus movimientos en la ficha. Una diferencia indica un cambio fuera del sistema.</span></div>
+          <div className="tbl"><table>
+            <thead><tr><th>Manilla</th><th>Estado</th><th>Titular</th><th className="num">Saldo</th><th className="num">Suma de movimientos</th><th className="num">Diferencia</th><th className="num">Crédito incl. / suma</th></tr></thead>
+            <tbody>{C.diferencias.map((d) => (
+              <tr key={d.cod}><td><CodLink cod={d.cod} /></td><td>{d.est}</td><td>{d.cli || '—'}</td><td className="num">{money(d.saldo)}</td><td className="num">{money(d.suma)}</td>
+                <td className="num"><span className="pill bad">{money(d.dif)}</span></td><td className="num">{money(d.cortesia)} / {money(d.sumaCort)}</td></tr>
+            ))}</tbody>
+          </table></div>
+          {C.sinManilla.length > 0 && <p className="muted" style={{ padding: '0 20px 14px' }}>Movimientos de códigos que ya no existen: {C.sinManilla.join(', ')}</p>}
+        </section>
+      )}
+    </div>
   );
 }
 
@@ -165,19 +199,19 @@ function Auditoria() {
   );
 }
 
-const TABS = [['mov', 'Movimientos', Movimientos], ['ev', 'Eventos', Eventos], ['turnos', 'Turnos de caja', Turnos], ['aud', 'Auditoría', Auditoria]];
+const TABS = [['mov', 'Movimientos', Movimientos], ['conc', 'Conciliación', Conciliacion], ['ev', 'Eventos', Eventos], ['turnos', 'Turnos de caja', Turnos], ['aud', 'Auditoría', Auditoria]];
 export default function Reportes() {
+  const { D } = useApp();
   const [t, setT] = useState('mov');
   const [filtro, setFiltro] = useState(null);
   const P = TABS.find((x) => x[0] === t)[2];
-  const verMovs = (id) => { setFiltro({ evento: String(id) }); setT('mov'); };
   return (
     <>
-      <Head titulo="Reportes" sub="Movimientos, eventos, turnos de caja y auditoría. Todo calculado sobre el historial completo." />
+      <Head titulo="Reportes" sub={`Movimientos, turnos de caja y auditoría de ${D.evento?.nombre || 'este evento'}. Todo calculado sobre el historial completo.`} />
       <div className="subnav" role="tablist">
         {TABS.map(([k, l]) => <button key={k} role="tab" aria-selected={t === k} onClick={() => { setFiltro(null); setT(k); }}>{l}</button>)}
       </div>
-      <P key={JSON.stringify(filtro)} filtro={filtro} verMovs={verMovs} />
+      <P key={JSON.stringify(filtro) + (D.evento?.id || '')} filtro={filtro} />
     </>
   );
 }

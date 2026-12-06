@@ -1,11 +1,11 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { get, onSesionExpirada, post } from './api.js';
+import { get, onElegirEvento, onSesionExpirada, post } from './api.js';
 import { fmtNum } from './util.js';
 
 const Ctx = createContext(null);
 export const useApp = () => useContext(Ctx);
 
-const VACIO = { puntos: [], usuarios: [], tipos: [], tiposInfo: [], metodos: [], manillas: {}, movs: [], productos: [], turnos: [], moneda: 'Bs', pol: { devolver: true, mantener: true, cerrar: true }, resumen: null, miTurno: null, marca: null, limCobro: 0, evento: null };
+const VACIO = { puntos: [], usuarios: [], tipos: [], tiposInfo: [], metodos: [], manillas: {}, movs: [], productos: [], turnos: [], moneda: 'Bs', pol: { devolver: true, mantener: true, cerrar: true }, resumen: null, miTurno: null, marca: null, limCobro: 0, evento: null, eventos: [], cargado: false };
 
 // Aplica nombre, color y logo del cliente a toda la pantalla.
 export function aplicarMarca(m) {
@@ -32,7 +32,7 @@ export function AppProvider({ children }) {
 
   const cargar = useCallback(async () => {
     const d = await get('estado');
-    setD({ ...VACIO, ...d });
+    setD({ ...VACIO, ...d, cargado: true });
     aplicarMarca(d.marca);
     return d;
   }, []);
@@ -57,6 +57,7 @@ export function AppProvider({ children }) {
   }, []);
 
   useEffect(() => {
+    onElegirEvento(() => { cargar().catch(() => {}); });
     onSesionExpirada((msg) => { setYo(null); setModal(null); setAviso(msg || 'Tu sesión expiró. Vuelve a iniciar sesión.'); });
     (async () => {
       try { const u = await get('yo'); setYo(u); await cargar(); }

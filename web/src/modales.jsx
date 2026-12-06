@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { Printer } from 'lucide-react';
-import { get } from './api.js';
+import { ArrowLeftRight, Ban, Gift, Printer, SlidersHorizontal, Unlock, UserCog } from 'lucide-react';
+import { get, post, put } from './api.js';
 import { useApp } from './store.jsx';
 import { Dialogo, Estado, FilaVacia } from './ui.jsx';
 import { fechaHora } from './util.js';
@@ -33,19 +33,87 @@ function Comprobante({ x }) {
 }
 export const useComprobante = () => { const { setModal } = useApp(); return (x) => setModal(<Comprobante x={x} />); };
 
+// Formulario de una acción sobre la manilla (titular, reasignar, ajuste, crédito). Al terminar vuelve a la ficha.
+function AccionManilla({ f, tipo }) {
+  const { D, accion, setModal, money } = useApp();
+  const volver = useFicha();
+  const [v, setV] = useState(tipo === 'titular' ? { cli: f.cli || '', doc: f.doc || '', tel: f.tel || '' } : { cli: '', doc: '', tel: '', tipo: f.tipo || '', monto: '', motivo: '', signo: '+' });
+  const [err, setErr] = useState(''), [busy, setBusy] = useState(false);
+  const set = (k) => (e) => setV({ ...v, [k]: e.target.value });
+  const C = {
+    titular: ['Datos del titular', 'Corrige el nombre, documento o teléfono de la misma persona.', 'Guardar',
+      () => put(`manillas/${f.cod}/titular`, v), 'Datos del titular guardados'],
+    reasignar: ['Reasignar a otra persona', `La manilla pasa a otra persona con su saldo (${money(f.saldo)}). Queda registrado quién era el titular anterior.`, 'Reasignar',
+      () => post(`manillas/${f.cod}/reasignar`, v), 'Manilla reasignada'],
+    ajuste: ['Ajuste de saldo', 'Corrige el saldo con un motivo. Queda como movimiento «Ajuste» con tu nombre, fecha y hora.', 'Aplicar ajuste',
+      () => post(`manillas/${f.cod}/ajuste`, { monto: (v.signo === '-' ? -1 : 1) * Number(v.monto), motivo: v.motivo }), (r) => `Ajuste aplicado · saldo ${money(r.saldo)}`],
+    credito: ['Crédito incluido', 'Saldo de cortesía: se gasta primero y no se devuelve en dinero.', 'Dar crédito',
+      () => post(`manillas/${f.cod}/credito`, { monto: v.monto, motivo: v.motivo }), (r) => `Crédito entregado · saldo ${money(r.saldo)}`],
+  }[tipo];
+  const ok = async (e) => {
+    e.preventDefault(); setErr(''); setBusy(true);
+    try { await accion(C[3], { ok: C[4], silencio: true }); await volver(f.cod); }
+    catch (z) { setErr(z.message); setBusy(false); }
+  };
+  const persona = tipo === 'titular' || tipo === 'reasignar';
+  return (
+    <form className="dialog sm" onSubmit={ok}>
+      <header><div><h4>{C[0]} · #{f.cod}</h4><div className="muted">{C[1]}</div></div></header>
+      <div className="body form">
+        {persona && <>
+          <div><label htmlFor="am-n">Nombre{tipo === 'reasignar' ? ' de la nueva persona' : ''}</label><input id="am-n" value={v.cli} onChange={set('cli')} maxLength={80} autoFocus /></div>
+          <div className="row">
+            <div><label htmlFor="am-d">Documento</label><input id="am-d" value={v.doc} onChange={set('doc')} maxLength={30} placeholder="Opcional" /></div>
+            <div><label htmlFor="am-t">Teléfono</label><input id="am-t" value={v.tel} onChange={set('tel')} maxLength={30} inputMode="tel" placeholder="Opcional" /></div>
+          </div>
+          {tipo === 'reasignar' && D.tipos.length > 0 && <div><label htmlFor="am-tp">Tipo de cliente</label><select id="am-tp" value={v.tipo} onChange={set('tipo')}>{D.tipos.map((t) => <option key={t}>{t}</option>)}</select></div>}
+        </>}
+        {!persona && (
+          <div className="row">
+            {tipo === 'ajuste' && <div style={{ flex: '0 1 130px' }}><label htmlFor="am-s">Tipo</label><select id="am-s" value={v.signo} onChange={set('signo')}><option value="+">Sumar</option><option value="-">Restar</option></select></div>}
+            <div><label htmlFor="am-m">Monto</label><input id="am-m" type="number" min="0.01" step="0.01" value={v.monto} onChange={set('monto')} autoFocus /></div>
+          </div>
+        )}
+        {tipo !== 'titular' && <div><label htmlFor="am-mo">Motivo (obligatorio)</label><input id="am-mo" value={v.motivo} onChange={set('motivo')} maxLength={120} placeholder={tipo === 'ajuste' ? 'Ej.: recarga cobrada en efectivo y no registrada' : tipo === 'credito' ? 'Ej.: cortesía por demora en barra' : 'Ej.: se la regaló a un familiar'} /></div>}
+        {tipo === 'ajuste' && v.monto > 0 && <div className="msg info">Saldo actual {money(f.saldo)} → {money(Math.round((f.saldo + (v.signo === '-' ? -1 : 1) * v.monto) * 100) / 100)}</div>}
+        {err && <div className="msg err">{err}</div>}
+      </div>
+      <footer><button type="button" className="btn" onClick={() => volver(f.cod)}>Volver</button><button className="btn primary" disabled={busy}>{C[2]}</button></footer>
+    </form>
+  );
+}
+
+const PUEDE = { manillas: ['admin', 'caja', 'supervisor'], ajustar: ['admin', 'supervisor'] };
+
 function Ficha({ f }) {
-  const { money } = useApp();
+  const { D, yo, money, accion, setModal } = useApp();
+  const volver = useFicha();
   const anu = new Set(f.movs.filter((m) => m.anula).map((m) => m.anula));
   const rec = f.movs.filter((m) => m.tipo === 'Recarga').reduce((a, m) => a + m.monto, 0);
   const gas = f.movs.filter((m) => m.tipo === 'Cobro' && !anu.has(m.id)).reduce((a, m) => a - m.monto, 0);
+  const abierto = !D.evento?.fin;
+  const gestiona = abierto && PUEDE.manillas.includes(yo.rol), ajusta = abierto && PUEDE.ajustar.includes(yo.rol);
+  const hacer = (fn, ok) => accion(fn, { ok }).then(() => volver(f.cod)).catch(() => {});
+  const abrir = (tipo) => setModal(<AccionManilla f={f} tipo={tipo} />);
+  const datos = [f.doc && 'Doc. ' + f.doc, f.tel && 'Tel. ' + f.tel, f.tipo, f.entrada && 'Entrada iPass ' + f.entrada].filter(Boolean).join(' · ');
   return (
-    <Dialogo titulo={`Manilla #${f.cod}`} sub={(f.cli || 'Sin nombre') + (f.tipo ? ' · ' + f.tipo : '')} extra={<Estado e={f.est} />}>
+    <Dialogo titulo={`Manilla #${f.cod}`} sub={(f.cli || 'Sin nombre') + (datos ? ' · ' + datos : '')} extra={<Estado e={f.est} />}>
       <div className="mini3">
-        <div><span>Saldo actual</span><b>{money(f.saldo)}</b></div>
+        <div><span>Saldo actual</span><b>{money(f.saldo)}</b>{f.cortesia > 0 && <small className="muted">{money(f.cortesia)} es crédito incluido</small>}</div>
         <div><span>Total recargado</span><b>{money(rec)}</b></div>
         <div><span>Total gastado</span><b>{money(gas)}</b></div>
       </div>
-      {f.clave && <p className="muted" style={{ margin: '4px 0 10px', fontSize: 13 }}>Clave de consulta de saldo del cliente: <b className="mono">{f.clave}</b></p>}
+      {f.clave && <p className="muted" style={{ margin: '4px 0 4px', fontSize: 13 }}>Clave de consulta de saldo del cliente: <b className="mono">{f.clave}</b>{f.chip && <> · Chip NFC <span className="mono">{f.chip}</span></>}</p>}
+      {(gestiona || ajusta) && f.est !== 'Disponible' && (
+        <div className="fila-acc">
+          {gestiona && <button className="btn sm" onClick={() => abrir('titular')}><UserCog />Datos del titular</button>}
+          {gestiona && f.est === 'Activa' && <button className="btn sm" onClick={() => abrir('reasignar')}><ArrowLeftRight />Reasignar</button>}
+          {gestiona && f.est === 'Activa' && <button className="btn sm danger" onClick={() => hacer(() => post(`manillas/${f.cod}/bloquear`), `Manilla #${f.cod} bloqueada`)}><Ban />Bloquear</button>}
+          {gestiona && f.est === 'Bloqueada' && <button className="btn sm" onClick={() => hacer(() => post(`manillas/${f.cod}/desbloquear`), `Manilla #${f.cod} desbloqueada`)}><Unlock />Desbloquear</button>}
+          {ajusta && <button className="btn sm" onClick={() => abrir('ajuste')}><SlidersHorizontal />Ajuste de saldo</button>}
+          {ajusta && f.est === 'Activa' && <button className="btn sm" onClick={() => abrir('credito')}><Gift />Crédito incluido</button>}
+        </div>
+      )}
       <div className="tbl">
         <table>
           <thead><tr><th>Fecha</th><th>Movimiento</th><th>Punto</th><th>Operador</th><th className="num">Monto</th></tr></thead>
@@ -55,7 +123,8 @@ function Ficha({ f }) {
                 <td>{fechaHora(m.t)}</td>
                 <td>{m.tipo}{anu.has(m.id) && <> <span className="pill warn">Anulado</span></>}{m.met && ' · ' + m.met}
                   {m.detalle && <><br /><small>{m.detalle.map((d) => d.cant + ' × ' + d.nombre).join(', ')}</small></>}
-                  {m.motivo && <><br /><small>{m.motivo}</small></>}</td>
+                  {m.motivo && <><br /><small>{m.motivo}</small></>}
+                  {m.cort !== 0 && m.tipo !== 'Crédito' && <><br /><small className="muted">{money(Math.abs(m.cort))} de crédito incluido</small></>}</td>
                 <td>{m.punto}</td><td>{m.op}</td>
                 <td className={'num ' + (m.monto > 0 ? 'plus' : 'minus')}>{m.monto > 0 ? '+ ' : '− '}{money(Math.abs(m.monto))}</td>
               </tr>

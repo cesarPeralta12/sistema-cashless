@@ -62,8 +62,6 @@ ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS clave_hash TEXT;
 ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS intentos INT NOT NULL DEFAULT 0;
 ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS bloqueado_hasta TIMESTAMPTZ;
 -- Anulaciones y turnos de caja
-ALTER TABLE movimientos DROP CONSTRAINT IF EXISTS movimientos_tipo_check;
-ALTER TABLE movimientos ADD CONSTRAINT movimientos_tipo_check CHECK (tipo IN ('Recarga','Cobro','Devolución','Traspaso','Anulación'));
 ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS anula BIGINT REFERENCES movimientos(id);
 ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS motivo TEXT;
 ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS turno_id BIGINT;
@@ -90,9 +88,6 @@ CREATE TABLE IF NOT EXISTS productos (
   UNIQUE (punto, nombre)
 );
 ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS detalle JSONB;
--- Renombrar un punto actualiza sus productos
-ALTER TABLE productos DROP CONSTRAINT IF EXISTS productos_punto_fkey;
-ALTER TABLE productos ADD CONSTRAINT productos_punto_fkey FOREIGN KEY (punto) REFERENCES puntos(nombre) ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- Registro de auditoría: quién cambió qué
 CREATE TABLE IF NOT EXISTS auditoria (
@@ -126,18 +121,10 @@ CREATE TABLE IF NOT EXISTS eventos (
   abrio   TEXT NOT NULL,
   cerro   TEXT
 );
-CREATE UNIQUE INDEX IF NOT EXISTS eventos_uno_abierto ON eventos ((true)) WHERE fin IS NULL;
 ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS evento_id BIGINT REFERENCES eventos(id);
 CREATE INDEX IF NOT EXISTS movimientos_evento ON movimientos (evento_id);
-CREATE OR REPLACE FUNCTION movimiento_evento() RETURNS trigger AS $f$
-BEGIN
-  IF NEW.evento_id IS NULL THEN
-    SELECT id INTO NEW.evento_id FROM eventos WHERE fin IS NULL;
-  END IF;
-  RETURN NEW;
-END $f$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS movimientos_evento ON movimientos;
-CREATE TRIGGER movimientos_evento BEFORE INSERT ON movimientos FOR EACH ROW EXECUTE FUNCTION movimiento_evento();
+DROP FUNCTION IF EXISTS movimiento_evento();
 
 -- Stock por producto (NULL = sin control de stock)
 ALTER TABLE productos ADD COLUMN IF NOT EXISTS stock INT CHECK (stock >= 0);
@@ -156,13 +143,146 @@ UPDATE config SET secreto = md5(random()::text || clock_timestamp()::text) || md
 
 -- Chip NFC vinculado a cada manilla (número de serie del chip, en hexadecimal)
 ALTER TABLE manillas ADD COLUMN IF NOT EXISTS chip TEXT;
-CREATE UNIQUE INDEX IF NOT EXISTS manillas_chip ON manillas (chip) WHERE chip IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS sesiones (
   token_hash TEXT PRIMARY KEY,
   usuario_id TEXT NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
   expira     TIMESTAMPTZ NOT NULL
 );
+
+-- ===== Eventos independientes =====
+-- Cada evento es un espacio propio: manillas, puntos, productos, tipos, métodos, turnos y movimientos.
+-- La primera vez, todo lo que ya existía pasa a un solo evento (el abierto o el más reciente).
+DO $mig$
+DECLARE ev BIGINT; viejos TEXT;
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'manillas' AND column_name = 'evento_id') THEN RETURN; END IF;
+  DROP INDEX IF EXISTS eventos_uno_abierto;
+  SELECT id INTO ev FROM eventos ORDER BY (fin IS NULL) DESC, id DESC LIMIT 1;
+  IF ev IS NULL THEN
+    INSERT INTO eventos (nombre, abrio) VALUES ('Evento inicial', 'Sistema') RETURNING id INTO ev;
+  END IF;
+  SELECT string_agg(nombre, ', ' ORDER BY id) INTO viejos FROM eventos WHERE id <> ev;
+  ALTER TABLE movimientos DISABLE TRIGGER movimientos_inmutable;
+  UPDATE movimientos SET evento_id = ev WHERE evento_id IS DISTINCT FROM ev;
+  ALTER TABLE movimientos ENABLE TRIGGER movimientos_inmutable;
+  DELETE FROM eventos WHERE id <> ev;
+  UPDATE eventos SET fin = NULL, cerro = NULL WHERE id = ev;
+  IF viejos IS NOT NULL THEN
+    INSERT INTO auditoria (usuario, accion, detalle) VALUES ('Sistema', 'Unió jornadas en un evento', left('Jornadas anteriores: ' || viejos, 300));
+  END IF;
+
+  ALTER TABLE productos DROP CONSTRAINT IF EXISTS productos_punto_fkey;
+  ALTER TABLE productos DROP CONSTRAINT IF EXISTS productos_punto_nombre_key;
+  DROP INDEX IF EXISTS manillas_chip;
+
+  ALTER TABLE manillas  ADD COLUMN evento_id BIGINT REFERENCES eventos(id);
+  ALTER TABLE puntos    ADD COLUMN evento_id BIGINT REFERENCES eventos(id);
+  ALTER TABLE tipos     ADD COLUMN evento_id BIGINT REFERENCES eventos(id);
+  ALTER TABLE metodos   ADD COLUMN evento_id BIGINT REFERENCES eventos(id);
+  ALTER TABLE productos ADD COLUMN evento_id BIGINT REFERENCES eventos(id);
+  ALTER TABLE turnos    ADD COLUMN evento_id BIGINT REFERENCES eventos(id);
+  UPDATE manillas SET evento_id = ev; UPDATE puntos SET evento_id = ev; UPDATE tipos SET evento_id = ev;
+  UPDATE metodos SET evento_id = ev; UPDATE productos SET evento_id = ev; UPDATE turnos SET evento_id = ev;
+  ALTER TABLE manillas  ALTER COLUMN evento_id SET NOT NULL;
+  ALTER TABLE puntos    ALTER COLUMN evento_id SET NOT NULL;
+  ALTER TABLE tipos     ALTER COLUMN evento_id SET NOT NULL;
+  ALTER TABLE metodos   ALTER COLUMN evento_id SET NOT NULL;
+  ALTER TABLE productos ALTER COLUMN evento_id SET NOT NULL;
+  ALTER TABLE turnos    ALTER COLUMN evento_id SET NOT NULL;
+  ALTER TABLE movimientos ALTER COLUMN evento_id SET NOT NULL;
+
+  ALTER TABLE manillas DROP CONSTRAINT manillas_pkey;
+  ALTER TABLE manillas ADD PRIMARY KEY (evento_id, cod);
+  ALTER TABLE puntos DROP CONSTRAINT puntos_pkey;
+  ALTER TABLE puntos ADD PRIMARY KEY (evento_id, nombre);
+  ALTER TABLE tipos DROP CONSTRAINT tipos_pkey;
+  ALTER TABLE tipos ADD PRIMARY KEY (evento_id, nombre);
+  ALTER TABLE metodos DROP CONSTRAINT metodos_pkey;
+  ALTER TABLE metodos ADD PRIMARY KEY (evento_id, nombre);
+  ALTER TABLE productos ADD CONSTRAINT productos_evento_punto_nombre UNIQUE (evento_id, punto, nombre);
+  ALTER TABLE productos ADD CONSTRAINT productos_punto_fkey FOREIGN KEY (evento_id, punto) REFERENCES puntos(evento_id, nombre) ON DELETE CASCADE ON UPDATE CASCADE;
+
+  -- Configuración propia de cada evento (antes era general).
+  ALTER TABLE eventos ADD COLUMN moneda TEXT NOT NULL DEFAULT 'Bs';
+  ALTER TABLE eventos ADD COLUMN lim_cobro BIGINT NOT NULL DEFAULT 0;
+  ALTER TABLE eventos ADD COLUMN pol_devolver BOOLEAN NOT NULL DEFAULT TRUE;
+  ALTER TABLE eventos ADD COLUMN pol_mantener BOOLEAN NOT NULL DEFAULT TRUE;
+  ALTER TABLE eventos ADD COLUMN pol_cerrar BOOLEAN NOT NULL DEFAULT TRUE;
+  ALTER TABLE eventos ADD COLUMN secreto TEXT;
+  UPDATE eventos e SET moneda = c.moneda, lim_cobro = c.lim_cobro, pol_devolver = c.pol_devolver, pol_mantener = c.pol_mantener,
+    pol_cerrar = c.pol_cerrar, secreto = c.secreto FROM config c WHERE c.id = 1 AND e.id = ev;
+END $mig$;
+
+-- Secreto propio por evento: la clave impresa en una etiqueta solo sirve para su evento.
+ALTER TABLE eventos ADD COLUMN IF NOT EXISTS secreto TEXT;
+UPDATE eventos SET secreto = md5(random()::text || clock_timestamp()::text || id) || md5(clock_timestamp()::text || random()::text) WHERE secreto IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS manillas_chip_evento ON manillas (evento_id, chip) WHERE chip IS NOT NULL;
+CREATE INDEX IF NOT EXISTS movimientos_evento_cod ON movimientos (evento_id, cod, id);
+CREATE INDEX IF NOT EXISTS turnos_evento ON turnos (evento_id);
+
+-- Operadores asignados a cada evento (el administrador ve todos).
+CREATE TABLE IF NOT EXISTS usuarios_eventos (
+  usuario_id TEXT NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+  evento_id  BIGINT NOT NULL REFERENCES eventos(id) ON DELETE CASCADE,
+  PRIMARY KEY (usuario_id, evento_id)
+);
+INSERT INTO usuarios_eventos (usuario_id, evento_id)
+  SELECT u.id, e.id FROM usuarios u, eventos e WHERE NOT EXISTS (SELECT 1 FROM usuarios_eventos) ON CONFLICT DO NOTHING;
+-- Evento elegido en cada sesión.
+ALTER TABLE sesiones ADD COLUMN IF NOT EXISTS evento_id BIGINT REFERENCES eventos(id) ON DELETE SET NULL;
+ALTER TABLE auditoria ADD COLUMN IF NOT EXISTS evento_id BIGINT;
+
+-- ===== Monedero: titular, créditos incluidos y nuevos movimientos =====
+ALTER TABLE manillas ADD COLUMN IF NOT EXISTS doc TEXT NOT NULL DEFAULT '';
+ALTER TABLE manillas ADD COLUMN IF NOT EXISTS tel TEXT NOT NULL DEFAULT '';
+-- Parte del saldo que es crédito incluido (cortesía): se gasta primero y no se devuelve en dinero.
+ALTER TABLE manillas ADD COLUMN IF NOT EXISTS cortesia BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE manillas DROP CONSTRAINT IF EXISTS manillas_cortesia_check;
+ALTER TABLE manillas ADD CONSTRAINT manillas_cortesia_check CHECK (cortesia >= 0 AND cortesia <= saldo);
+-- Cuánto de cada movimiento fue crédito incluido (para anular, devolver y conciliar con exactitud).
+ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS cort BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE movimientos DROP CONSTRAINT IF EXISTS movimientos_tipo_check;
+ALTER TABLE movimientos ADD CONSTRAINT movimientos_tipo_check CHECK (tipo IN ('Recarga','Cobro','Devolución','Traspaso','Anulación','Ajuste','Crédito','Vencimiento'));
+-- Crédito incluido que recibe automáticamente cada tipo de cliente al activar su manilla.
+ALTER TABLE tipos ADD COLUMN IF NOT EXISTS credito BIGINT NOT NULL DEFAULT 0;
+-- Vencimiento del saldo: 'no' (nunca), 'cortesia' (solo el crédito incluido) o 'todo'; al cerrar el evento o en una fecha.
+ALTER TABLE eventos ADD COLUMN IF NOT EXISTS vence TEXT NOT NULL DEFAULT 'no';
+ALTER TABLE eventos DROP CONSTRAINT IF EXISTS eventos_vence_check;
+ALTER TABLE eventos ADD CONSTRAINT eventos_vence_check CHECK (vence IN ('no','cortesia','todo'));
+ALTER TABLE eventos ADD COLUMN IF NOT EXISTS vence_en TIMESTAMPTZ;
+ALTER TABLE eventos ADD COLUMN IF NOT EXISTS vencido TIMESTAMPTZ;
+ALTER TABLE eventos ADD COLUMN IF NOT EXISTS lugar TEXT NOT NULL DEFAULT '';
+-- Integración con iPass (docs/integracion-ipass.md): evento que viene de la ticketera.
+ALTER TABLE eventos ADD COLUMN IF NOT EXISTS ipass_id TEXT;
+ALTER TABLE eventos ADD COLUMN IF NOT EXISTS ipass_org TEXT;
+ALTER TABLE eventos ADD COLUMN IF NOT EXISTS ipass_estado TEXT;
+ALTER TABLE eventos ADD COLUMN IF NOT EXISTS ipass_activo BOOLEAN;
+ALTER TABLE eventos ADD COLUMN IF NOT EXISTS ipass_sync TIMESTAMPTZ;
+ALTER TABLE eventos ADD COLUMN IF NOT EXISTS funciones JSONB NOT NULL DEFAULT '[]';
+CREATE UNIQUE INDEX IF NOT EXISTS eventos_ipass ON eventos (ipass_id) WHERE ipass_id IS NOT NULL;
+-- Entrada de iPass canjeada por la manilla: una entrada, una manilla por evento.
+ALTER TABLE manillas ADD COLUMN IF NOT EXISTS entrada TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS manillas_entrada ON manillas (evento_id, entrada) WHERE entrada IS NOT NULL;
+-- Puntos del evento: tipo (venta, recarga, devolución, canje o control), ubicación, estado y operadores.
+ALTER TABLE puntos ADD COLUMN IF NOT EXISTS tipo TEXT NOT NULL DEFAULT 'venta';
+ALTER TABLE puntos DROP CONSTRAINT IF EXISTS puntos_tipo_check;
+ALTER TABLE puntos ADD CONSTRAINT puntos_tipo_check CHECK (tipo IN ('venta','recarga','devolucion','canje','control'));
+ALTER TABLE puntos ADD COLUMN IF NOT EXISTS ubicacion TEXT NOT NULL DEFAULT '';
+ALTER TABLE puntos ADD COLUMN IF NOT EXISTS abierto BOOLEAN NOT NULL DEFAULT TRUE;
+CREATE TABLE IF NOT EXISTS puntos_usuarios (
+  evento_id  BIGINT NOT NULL,
+  punto      TEXT NOT NULL,
+  usuario_id TEXT NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+  PRIMARY KEY (evento_id, punto, usuario_id),
+  FOREIGN KEY (evento_id, punto) REFERENCES puntos(evento_id, nombre) ON DELETE CASCADE ON UPDATE CASCADE
+);
+-- Stock mínimo: por debajo, el producto aparece en alertas.
+ALTER TABLE productos ADD COLUMN IF NOT EXISTS stock_min INTEGER;
+-- Datos opcionales del operador (carga masiva desde Excel): documento, teléfono y equipo asignado.
+ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS doc TEXT NOT NULL DEFAULT '';
+ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS tel TEXT NOT NULL DEFAULT '';
+ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS equipo TEXT NOT NULL DEFAULT '';
 `;
 
 async function prepararBase(pool) {

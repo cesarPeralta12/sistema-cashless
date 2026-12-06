@@ -4,7 +4,7 @@ import { post } from '../api.js';
 import { useApp } from '../store.jsx';
 import { FilaVacia, Head, Msg, Panel, useMsg } from '../ui.jsx';
 import { CodLink, useComprobante } from '../modales.jsx';
-import { hora, norm, uid } from '../util.js';
+import { hora, misPuntos, norm, uid } from '../util.js';
 
 function Turno() {
   const { D, yo, money } = useApp();
@@ -55,6 +55,9 @@ export default function Recargas() {
   // Identificador de la recarga: se conserva mientras no cambien los datos, así un reintento no carga dos veces.
   const idem = useRef({ clave: '', id: '' });
   const metodo = D.metodos.includes(met) ? met : D.metodos[0] || '';
+  const PR = misPuntos(D, yo, 'recarga');
+  const [pSel, setPSel] = useState('');
+  const puntoR = PR.includes(pSel) ? pSel : PR[0] || '';
   const R = D.movs.filter((x) => x.tipo === 'Recarga').slice(-10).reverse();
   const rapidos = [50, 100, 200, 500];
 
@@ -64,7 +67,7 @@ export default function Recargas() {
     setUlt(null);
     const clave = [norm(cod), monto, metodo].join('|');
     if (idem.current.clave !== clave) idem.current = { clave, id: uid() };
-    const r = await correr(() => post('recargas', { cod: norm(cod), monto, metodo, idem: idem.current.id }), (r) => `✓ Recarga registrada · #${r.cod} · ${money(r.antes)} → ${money(r.saldo)}`);
+    const r = await correr(() => post('recargas', { cod: norm(cod), monto, metodo, idem: idem.current.id, ...(puntoR ? { punto: puntoR } : {}) }), (r) => `✓ Recarga registrada · #${r.cod} · ${money(r.antes)} → ${money(r.saldo)}`);
     if (r) { idem.current = { clave: '', id: '' }; setMonto(''); setUlt(r); toast('Recarga de ' + money(r.saldo - r.antes) + ' registrada'); }
   };
 
@@ -82,6 +85,10 @@ export default function Recargas() {
                     {D.metodos.length ? D.metodos.map((x) => <option key={x}>{x}</option>) : <option value="">Sin métodos</option>}
                   </select></div>
               </div>
+              {PR.length > 0 && (
+                <div><label htmlFor="rc-pt">Punto de recarga</label>
+                  <select id="rc-pt" value={puntoR} onChange={(e) => setPSel(e.target.value)}>{PR.map((x) => <option key={x}>{x}</option>)}</select></div>
+              )}
               <div>
                 <label htmlFor="rc-monto">Monto ({D.moneda})</label>
                 <input id="rc-monto" type="number" min="0.01" step="0.01" value={monto} onChange={(e) => setMonto(e.target.value)} placeholder="0" style={{ fontSize: 20, fontWeight: 700 }} />

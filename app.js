@@ -1,11 +1,14 @@
 // API del sistema cashless.
 // El servidor es la única fuente de verdad del saldo: cada operación de dinero
 // corre en una transacción y valida estado y saldo en la base de datos.
+// Todo trabaja por evento: cada evento tiene sus propias manillas, puntos, productos,
+// tipos de cliente, métodos de recarga, turnos y movimientos.
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const A = require('./auth');
+const XLSX = require('./xlsx');
 
 // Qué perfil puede hacer cada acción (la misma tabla que se ve en Configuración).
 const PERMISOS = {
@@ -17,21 +20,26 @@ const PERMISOS = {
   reportes:     ['admin', 'supervisor', 'contador'],
   configurar:   ['admin'],
   anular:       ['admin', 'supervisor'],
+  ajustar:      ['admin', 'supervisor'],
   turno:        ['admin', 'caja'],
   eventos:      ['admin', 'supervisor'],
 };
 // Una recarga cuenta como efectivo en el turno si su método contiene "efectivo".
 const ES_EFECTIVO = "met ILIKE '%efectivo%'";
 const ROLES = ['admin', 'supervisor', 'caja', 'punto', 'contador'];
+const VENCE = ['no', 'cortesia', 'todo'];
+// Tipos de punto: qué se hace en cada uno (pedido de la reunión del 2/12).
+const TIPOS_PUNTO = ['venta', 'recarga', 'devolucion', 'canje', 'control'];
 
 class Fallo extends Error {
-  constructor(status, mensaje) { super(mensaje); this.status = status; }
+  constructor(status, mensaje, extra) { super(mensaje); this.status = status; this.extra = extra; }
 }
 
 const pad = (n) => String(n).padStart(6, '0');
 function normCod(c) {
   c = String(c ?? '').trim().replace(/^#/, '');
   if (!c) throw new Fallo(400, 'Falta el código de la manilla.');
+  if (c.length > 20) throw new Fallo(400, 'Código de manilla no válido.');
   return /^\d+$/.test(c) ? pad(Number(c)) : c;
 }
 function aCentavos(x) {
@@ -41,6 +49,8 @@ function aCentavos(x) {
   if (c > 100000000) throw new Fallo(400, 'El monto es demasiado alto.');
   return c;
 }
+// Monto opcional: vacío o 0 = sin valor.
+const aCentavosOpc = (x) => (x === '' || x == null || Number(x) === 0 ? 0 : aCentavos(x));
 const aUnidades = (c) => Number(c) / 100;
 function texto(x, campo, max = 80) {
   const v = String(x ?? '').trim();
@@ -48,11 +58,14 @@ function texto(x, campo, max = 80) {
   if (v.length > max) throw new Fallo(400, `${campo} es demasiado largo.`);
   return v;
 }
+const opcional = (x, max) => String(x ?? '').trim().slice(0, max);
 
-function crearApp(pool) {
+function crearApp(pool, opciones = {}) {
   const app = express();
   app.set('trust proxy', 1); // detrás del proxy de Coolify: detectar HTTPS para la cookie segura
-  app.use(express.json({ limit: '400kb' }));
+  const jsonChico = express.json({ limit: '400kb', verify: (req, _res, buf) => { req.raw = buf; } });
+  const jsonGrande = express.json({ limit: '8mb' }); // solo para subir un Excel
+  app.use((req, res, next) => (req.path === '/api/usuarios/importar' ? jsonGrande : jsonChico)(req, res, next));
 
   // Transacción con reintento simple.
   async function tx(fn) {
@@ -72,27 +85,70 @@ function crearApp(pool) {
 
   // Usuario que opera: sale de la sesión iniciada (cookie HttpOnly).
   async function usuario(req) {
+    if (req.u) return req.u;
     const t = A.leerCookie(req, A.COOKIE);
     if (!t) throw new Fallo(401, 'Inicia sesión para continuar.');
     const { rows } = await pool.query(
-      'SELECT u.id, u.nombre, u.rol FROM sesiones s JOIN usuarios u ON u.id = s.usuario_id WHERE s.token_hash = $1 AND s.expira > now()',
+      'SELECT u.id, u.nombre, u.rol, s.evento_id AS sel, s.token_hash FROM sesiones s JOIN usuarios u ON u.id = s.usuario_id WHERE s.token_hash = $1 AND s.expira > now()',
       [A.hashToken(t)]);
     if (!rows[0]) throw new Fallo(401, 'Tu sesión expiró. Vuelve a iniciar sesión.');
-    return rows[0];
+    const { sel, token_hash, ...u } = rows[0];
+    Object.defineProperty(u, 'sel', { value: sel ? Number(sel) : null, enumerable: false });
+    Object.defineProperty(u, 'token', { value: token_hash, enumerable: false });
+    req.u = u;
+    return u;
   }
-  const puede = (accion) => async (req, _res, next) => {
+
+  // ---------- eventos: a cuáles entra cada usuario ----------
+  // El administrador ve todos los eventos; los demás, solo los que tienen asignados.
+  async function eventosDe(u, c = pool) {
+    const q = u.rol === 'admin'
+      ? await c.query('SELECT * FROM eventos ORDER BY (fin IS NULL) DESC, id DESC')
+      : await c.query('SELECT e.* FROM eventos e JOIN usuarios_eventos ue ON ue.evento_id = e.id WHERE ue.usuario_id = $1 ORDER BY (e.fin IS NULL) DESC, e.id DESC', [u.id]);
+    return q.rows;
+  }
+  // Evento con el que trabaja la sesión. Si no eligió y solo tiene un evento abierto, se usa ese.
+  async function eventoOpcional(req) {
+    const u = await usuario(req);
+    if (req.ev !== undefined) return req.ev;
+    const mios = await eventosDe(u);
+    let ev = u.sel ? mios.find((e) => Number(e.id) === u.sel) : null;
+    if (!ev) {
+      const abiertos = mios.filter((e) => !e.fin);
+      ev = abiertos.length === 1 ? abiertos[0] : null;
+      const nuevo = ev ? Number(ev.id) : null;
+      if (nuevo !== u.sel) await pool.query('UPDATE sesiones SET evento_id = $2 WHERE token_hash = $1', [u.token, nuevo]);
+    }
+    req.ev = ev || null;
+    return req.ev;
+  }
+  async function eventoRequerido(req) {
+    const ev = await eventoOpcional(req);
+    if (!ev) throw new Fallo(409, 'Elige un evento para continuar.', { elegirEvento: true });
+    return ev;
+  }
+  const evId = (req) => Number(req.ev.id);
+  // Las operaciones de dinero solo se hacen en un evento abierto.
+  function abierto(req) {
+    if (req.ev.fin) throw new Fallo(409, `El evento «${req.ev.nombre}» está cerrado. No se pueden registrar operaciones.`);
+  }
+
+  // conEvento = false para acciones generales (usuarios, marca, lista de eventos).
+  const puede = (accion, conEvento = true) => async (req, _res, next) => {
     try {
       const u = await usuario(req);
       if (!PERMISOS[accion].includes(u.rol)) throw new Fallo(403, 'Tu perfil no tiene permiso para esta acción.');
-      req.u = u;
+      if (conEvento) await eventoRequerido(req);
       next();
     } catch (e) { next(e); }
   };
   const h = (fn) => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
   // Deja constancia de un cambio de configuración o de una acción sensible.
-  async function auditar(quien, accion, detalle, c = pool) {
-    await c.query('INSERT INTO auditoria (usuario, accion, detalle) VALUES ($1, $2, $3)', [quien, accion, detalle == null ? null : String(detalle).slice(0, 300)]);
+  async function auditar(quien, accion, detalle, c = pool, ev = null) {
+    await c.query('INSERT INTO auditoria (usuario, accion, detalle, evento_id) VALUES ($1, $2, $3, $4)',
+      [quien, accion, detalle == null ? null : String(detalle).slice(0, 300), ev == null ? null : Number(ev)]);
   }
+  const aud = (req, accion, detalle, c = pool) => auditar(req.u.nombre, accion, detalle, c, req.ev ? req.ev.id : null);
 
   // ---------- lectura ----------
   app.get('/api/salud', h(async (_req, res) => {
@@ -172,69 +228,102 @@ function crearApp(pool) {
 
   app.get('/api/yo', h(async (req, res) => res.json(await usuario(req))));
 
+  // Sesión: usuario, evento elegido y eventos a los que puede entrar (para el selector de la web y de la app).
+  app.get('/api/sesion', h(async (req, res) => {
+    const u = await usuario(req);
+    const ev = await eventoOpcional(req);
+    res.json({ usuario: u, evento: ev ? fmtEvento(ev) : null, eventos: (await eventosDe(u)).map(fmtEvento) });
+  }));
+  app.post('/api/sesion/evento', h(async (req, res) => {
+    const u = await usuario(req);
+    const id = Number(req.body.id);
+    const ev = (await eventosDe(u)).find((e) => Number(e.id) === id);
+    if (!ev) throw new Fallo(403, 'No tienes acceso a ese evento.');
+    await pool.query('UPDATE sesiones SET evento_id = $2 WHERE token_hash = $1', [u.token, id]);
+    res.json({ evento: fmtEvento(ev) });
+  }));
+
   app.get('/api/estado', h(async (req, res) => {
-    // El perfil Punto de consumo solo recibe lo necesario para cobrar: sin clientes, saldos ni movimientos ajenos.
-    const solo = (await usuario(req)).rol === 'punto';
-    const [cfg, us, pt, tp, mt, ma, mv] = await Promise.all([
-      pool.query('SELECT * FROM config WHERE id = 1'),
-      pool.query('SELECT id, nombre, rol, (clave_hash IS NOT NULL) AS activo, (bloqueado_hasta > now()) AS bloqueado FROM usuarios ORDER BY creado, id'),
-      pool.query('SELECT nombre FROM puntos ORDER BY creado'),
-      pool.query('SELECT nombre, tope_diario, restringido FROM tipos ORDER BY creado'),
-      pool.query('SELECT nombre FROM metodos ORDER BY creado'),
-      pool.query('SELECT cod, est, cli, tipo, saldo FROM manillas ORDER BY cod'),
-      pool.query('SELECT id, t, tipo, cod, monto, punto, op, met, anula, motivo, turno_id, detalle FROM movimientos ORDER BY id DESC LIMIT 2000'),
-    ]);
-    const pr = await pool.query('SELECT id, punto, nombre, precio, restringido, stock FROM productos ORDER BY punto, creado, id');
-    const ev = await pool.query('SELECT * FROM eventos WHERE fin IS NULL');
-    const tu = await pool.query('SELECT * FROM turnos ORDER BY id DESC LIMIT 100');
     const yo = await usuario(req);
-    const mio = await pool.query('SELECT * FROM turnos WHERE usuario_id = $1 AND cerrado IS NULL', [yo.id]);
-    const c = cfg.rows[0];
-    const resumen = solo ? null : await resumenGeneral(c.zona);
+    // El perfil Punto de consumo solo recibe lo necesario para cobrar: sin clientes, saldos ni movimientos ajenos.
+    const solo = yo.rol === 'punto';
+    const c = (await pool.query('SELECT * FROM config WHERE id = 1')).rows[0];
+    const ev = await eventoOpcional(req);
+    const mios = (await eventosDe(yo)).map(fmtEvento);
+    const us = await pool.query(`SELECT u.id, u.nombre, u.rol, u.doc, u.tel, u.equipo, (u.clave_hash IS NOT NULL) AS activo, (u.bloqueado_hasta > now()) AS bloqueado,
+        COALESCE(array_agg(ue.evento_id) FILTER (WHERE ue.evento_id IS NOT NULL), '{}') AS eventos
+      FROM usuarios u LEFT JOIN usuarios_eventos ue ON ue.usuario_id = u.id GROUP BY u.id ORDER BY u.creado, u.id`);
+    const usuarios = (solo ? us.rows.filter((u) => u.id === yo.id) : us.rows).map((u) => ({ ...u, eventos: u.eventos.map(Number) }));
+    const base = { marca: marcaDe(c), eventos: mios, usuarios };
+    if (!ev) return res.json({ ...base, evento: null, moneda: c.moneda });
+    const E = Number(ev.id);
+    const [pt, tp, mt, ma, mv, pr, tu, mio] = await Promise.all([
+      pool.query(`SELECT p.nombre, p.tipo, p.ubicacion, p.abierto,
+          COALESCE(array_agg(pu.usuario_id) FILTER (WHERE pu.usuario_id IS NOT NULL), '{}') AS operadores
+        FROM puntos p LEFT JOIN puntos_usuarios pu ON pu.evento_id = p.evento_id AND pu.punto = p.nombre
+        WHERE p.evento_id = $1 GROUP BY p.evento_id, p.nombre ORDER BY p.creado`, [E]),
+      pool.query('SELECT nombre, tope_diario, restringido, credito FROM tipos WHERE evento_id = $1 ORDER BY creado', [E]),
+      pool.query('SELECT nombre FROM metodos WHERE evento_id = $1 ORDER BY creado', [E]),
+      solo ? { rows: [] } : pool.query('SELECT cod, est, cli, doc, tel, tipo, saldo, cortesia, chip, entrada FROM manillas WHERE evento_id = $1 ORDER BY cod', [E]),
+      pool.query(`SELECT id, t, tipo, cod, monto, cort, punto, op, met, anula, motivo, turno_id, detalle FROM movimientos
+        WHERE evento_id = $1 ${solo ? 'AND op = $2' : ''} ORDER BY id DESC LIMIT ${solo ? 50 : 2000}`, solo ? [E, yo.nombre] : [E]),
+      pool.query('SELECT id, punto, nombre, precio, restringido, stock, stock_min FROM productos WHERE evento_id = $1 ORDER BY punto, creado, id', [E]),
+      solo ? { rows: [] } : pool.query('SELECT * FROM turnos WHERE evento_id = $1 ORDER BY id DESC LIMIT 100', [E]),
+      pool.query('SELECT * FROM turnos WHERE usuario_id = $1 AND cerrado IS NULL', [yo.id]),
+    ]);
     const manillas = {};
-    if (!solo) for (const m of ma.rows) manillas[m.cod] = { ...m, saldo: aUnidades(m.saldo) };
-    const movs = solo ? mv.rows.filter((m) => m.op === yo.nombre).slice(0, 50) : mv.rows;
+    for (const m of ma.rows) manillas[m.cod] = { ...m, saldo: aUnidades(m.saldo), cortesia: aUnidades(m.cortesia) };
     res.json({
-      moneda: c.moneda,
-      marca: marcaDe(c),
-      limCobro: aUnidades(c.lim_cobro),
-      tiposInfo: tp.rows.map((r) => ({ nombre: r.nombre, tope: aUnidades(r.tope_diario), restringido: r.restringido })),
-      pol: { devolver: c.pol_devolver, mantener: c.pol_mantener, cerrar: c.pol_cerrar },
-      usuarios: solo ? us.rows.filter((u) => u.id === yo.id) : us.rows,
+      ...base,
+      evento: fmtEvento(ev),
+      moneda: ev.moneda,
+      limCobro: aUnidades(ev.lim_cobro),
+      tiposInfo: tp.rows.map((r) => ({ nombre: r.nombre, tope: aUnidades(r.tope_diario), restringido: r.restringido, credito: aUnidades(r.credito) })),
+      pol: { devolver: ev.pol_devolver, mantener: ev.pol_mantener, cerrar: ev.pol_cerrar },
       puntos: pt.rows.map((r) => r.nombre),
+      puntosInfo: pt.rows,
       tipos: tp.rows.map((r) => r.nombre),
       metodos: mt.rows.map((r) => r.nombre),
       manillas,
-      movs: movs.reverse().map((m) => ({ ...m, id: Number(m.id), anula: m.anula ? Number(m.anula) : null, turno_id: m.turno_id ? Number(m.turno_id) : null, t: new Date(m.t).getTime(), monto: aUnidades(m.monto) })),
-      productos: pr.rows.map((p) => ({ id: Number(p.id), punto: p.punto, nombre: p.nombre, precio: aUnidades(p.precio), restringido: p.restringido, stock: p.stock })),
-      evento: ev.rows[0] ? fmtEvento(ev.rows[0]) : null,
-      resumen,
-      turnos: solo ? [] : tu.rows.map(fmtTurno),
+      movs: mv.rows.reverse().map(fmtMov),
+      productos: pr.rows.map((p) => ({ id: Number(p.id), punto: p.punto, nombre: p.nombre, precio: aUnidades(p.precio), restringido: p.restringido, stock: p.stock, stockMin: p.stock_min })),
+      // Alertas de stock: agotado, o en o por debajo del mínimo definido.
+      alertasStock: pr.rows.filter((p) => p.stock != null && (p.stock === 0 || (p.stock_min != null && p.stock <= p.stock_min)))
+        .map((p) => ({ id: Number(p.id), punto: p.punto, nombre: p.nombre, stock: p.stock, stockMin: p.stock_min })),
+      resumen: solo ? null : await resumenGeneral(c.zona, E),
+      turnos: tu.rows.map(fmtTurno),
       miTurno: mio.rows[0] ? await resumenTurno(pool, mio.rows[0]) : null,
     });
   }));
+  const fmtMov = (m) => ({ ...m, id: Number(m.id), anula: m.anula ? Number(m.anula) : null, turno_id: m.turno_id ? Number(m.turno_id) : null,
+    t: new Date(m.t).getTime(), monto: aUnidades(m.monto), cort: aUnidades(m.cort || 0) });
 
-  // Totales sobre TODOS los movimientos (la pantalla solo recibe los últimos 2.000).
+  // Totales sobre TODOS los movimientos del evento (la pantalla solo recibe los últimos 2.000).
   // Ventas netas = cobros − anulaciones. Las estadísticas excluyen los cobros anulados.
-  async function resumenGeneral(zona) {
+  async function resumenGeneral(zona, E) {
     const tot = (await pool.query(`SELECT
         COALESCE(SUM(monto) FILTER (WHERE tipo='Recarga'),0) AS rec,
         COALESCE(-SUM(monto) FILTER (WHERE tipo IN ('Cobro','Anulación')),0) AS cob,
         COALESCE(-SUM(monto) FILTER (WHERE tipo='Devolución'),0) AS dev,
+        COALESCE(SUM(monto) FILTER (WHERE tipo='Ajuste'),0) AS aju,
+        COALESCE(SUM(monto) FILTER (WHERE tipo='Crédito'),0) AS cre,
+        COALESCE(-SUM(monto) FILTER (WHERE tipo='Vencimiento'),0) AS ven,
         COUNT(*) AS n,
-        (SELECT COALESCE(SUM(saldo),0) FROM manillas) AS saldo
-      FROM movimientos`)).rows[0];
-    const pp = (await pool.query(`SELECT punto, -SUM(monto) AS total FROM movimientos WHERE tipo IN ('Cobro','Anulación') GROUP BY punto HAVING SUM(monto) <> 0 ORDER BY 2 DESC`)).rows;
-    const validos = `tipo='Cobro' AND NOT EXISTS (SELECT 1 FROM movimientos a WHERE a.anula = m.id)`;
-    const hr = (await pool.query(`SELECT EXTRACT(HOUR FROM t AT TIME ZONE $1)::int AS h, -SUM(monto) AS total, COUNT(*) AS n
-      FROM movimientos m WHERE ${validos} AND t >= now() - interval '24 hours' GROUP BY 1`, [zona])).rows;
+        (SELECT COALESCE(SUM(saldo),0) FROM manillas WHERE evento_id = $1) AS saldo,
+        (SELECT COALESCE(SUM(cortesia),0) FROM manillas WHERE evento_id = $1) AS cortesia
+      FROM movimientos WHERE evento_id = $1`, [E])).rows[0];
+    const pp = (await pool.query(`SELECT punto, -SUM(monto) AS total FROM movimientos WHERE evento_id = $1 AND tipo IN ('Cobro','Anulación') GROUP BY punto HAVING SUM(monto) <> 0 ORDER BY 2 DESC`, [E])).rows;
+    const validos = `m.evento_id = $1 AND m.tipo='Cobro' AND NOT EXISTS (SELECT 1 FROM movimientos a WHERE a.anula = m.id)`;
+    const hr = (await pool.query(`SELECT EXTRACT(HOUR FROM t AT TIME ZONE $2)::int AS h, -SUM(monto) AS total, COUNT(*) AS n
+      FROM movimientos m WHERE ${validos} AND t >= now() - interval '24 hours' GROUP BY 1`, [E, zona])).rows;
     const top = (await pool.query(`SELECT d->>'nombre' AS nombre, SUM((d->>'cant')::int) AS n, SUM((d->>'cant')::int * (d->>'precio')::numeric) AS total
-      FROM movimientos m, jsonb_array_elements(m.detalle) d WHERE ${validos} AND m.detalle IS NOT NULL GROUP BY 1 ORDER BY 3 DESC LIMIT 5`)).rows;
-    const dist = async (col) => (await pool.query(`SELECT DISTINCT ${col} AS v FROM movimientos ORDER BY 1`)).rows.map((x) => x.v);
+      FROM movimientos m, jsonb_array_elements(m.detalle) d WHERE ${validos} AND m.detalle IS NOT NULL GROUP BY 1 ORDER BY 3 DESC LIMIT 5`, [E])).rows;
+    const dist = async (col) => (await pool.query(`SELECT DISTINCT ${col} AS v FROM movimientos WHERE evento_id = $1 ORDER BY 1`, [E])).rows.map((x) => x.v);
     const horas = Array(24).fill(0);
     for (const x of hr) horas[x.h] = aUnidades(x.total);
     return {
-      rec: aUnidades(tot.rec), cob: aUnidades(tot.cob), dev: aUnidades(tot.dev), saldo: aUnidades(tot.saldo), n: Number(tot.n),
+      rec: aUnidades(tot.rec), cob: aUnidades(tot.cob), dev: aUnidades(tot.dev), aju: aUnidades(tot.aju), cre: aUnidades(tot.cre), ven: aUnidades(tot.ven),
+      saldo: aUnidades(tot.saldo), cortesia: aUnidades(tot.cortesia), n: Number(tot.n),
       porPunto: pp.map((x) => ({ punto: x.punto, total: aUnidades(x.total) })),
       horas, nCobros24: hr.reduce((a, x) => a + Number(x.n), 0), total24: aUnidades(hr.reduce((a, x) => a + Number(x.total), 0)),
       top: top.map((x) => ({ nombre: x.nombre, n: Number(x.n), total: Number(x.total) })),
@@ -242,65 +331,409 @@ function crearApp(pool) {
     };
   }
 
-  // Reportes: el filtrado y las sumas se hacen en el servidor sobre todos los movimientos.
+  // Reportes: el filtrado y las sumas se hacen en el servidor sobre todos los movimientos del evento.
   app.get('/api/movimientos', puede('reportes'), h(async (req, res) => {
     const zona = (await pool.query('SELECT zona FROM config WHERE id = 1')).rows[0].zona;
-    const cond = [], p = [];
+    const p = [evId(req)], cond = ['m.evento_id = $1'];
     const f = String(req.query.fecha || '');
-    if (/^\d{4}-\d{2}-\d{2}$/.test(f)) { p.push(f, zona); cond.push(`m.t >= ($1::date::timestamp AT TIME ZONE $2) AND m.t < (($1::date + 1)::timestamp AT TIME ZONE $2)`); }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(f)) { p.push(f, zona); cond.push(`m.t >= ($2::date::timestamp AT TIME ZONE $3) AND m.t < (($2::date + 1)::timestamp AT TIME ZONE $3)`); }
     for (const k of ['punto', 'op', 'tipo']) if (req.query[k]) { p.push(String(req.query[k])); cond.push(`m.${k} = $${p.length}`); }
-    if (/^\d+$/.test(String(req.query.evento || ''))) { p.push(Number(req.query.evento)); cond.push(`m.evento_id = $${p.length}`); }
-    const where = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
+    if (req.query.cod) { p.push(normCod(req.query.cod)); cond.push(`m.cod = $${p.length}`); }
+    const where = 'WHERE ' + cond.join(' AND ');
     const sum = (await pool.query(`SELECT tipo, COUNT(*) AS n, SUM(ABS(monto)) AS total FROM movimientos m ${where} GROUP BY tipo`, p)).rows;
-    const L = (await pool.query(`SELECT m.id, m.t, m.tipo, m.cod, m.monto, m.punto, m.op, m.met, m.motivo, m.anula,
+    const L = (await pool.query(`SELECT m.id, m.t, m.tipo, m.cod, m.monto, m.cort, m.punto, m.op, m.met, m.motivo, m.anula,
         EXISTS (SELECT 1 FROM movimientos a WHERE a.anula = m.id) AS anulado
       FROM movimientos m ${where} ORDER BY m.id DESC LIMIT 3000`, p)).rows;
     const sumas = {};
     for (const x of sum) sumas[x.tipo] = { n: Number(x.n), total: aUnidades(x.total) };
+    res.json({ total: sum.reduce((a, x) => a + Number(x.n), 0), sumas, movs: L.map(fmtMov) });
+  }));
+
+  // ---------- monitor en vivo ----------
+  // Totales del evento, actividad por punto, operador y hora, y los últimos movimientos.
+  app.get('/api/monitor', puede('reportes'), h(async (req, res) => {
+    const E = evId(req);
+    const zona = (await pool.query('SELECT zona FROM config WHERE id = 1')).rows[0].zona;
+    const [tot, pts, ops, hrs, ult, ritmo] = await Promise.all([
+      pool.query(`SELECT
+          COALESCE(SUM(monto) FILTER (WHERE tipo='Recarga'),0) AS rec, COUNT(*) FILTER (WHERE tipo='Recarga') AS n_rec,
+          COALESCE(-SUM(monto) FILTER (WHERE tipo IN ('Cobro','Anulación')),0) AS ventas, COUNT(*) FILTER (WHERE tipo='Cobro') AS n_cob,
+          COALESCE(-SUM(monto) FILTER (WHERE tipo='Devolución'),0) AS dev,
+          (SELECT COALESCE(SUM(saldo),0) FROM manillas WHERE evento_id = $1) AS saldo,
+          (SELECT COUNT(*) FROM manillas WHERE evento_id = $1 AND est = 'Activa') AS activas
+        FROM movimientos WHERE evento_id = $1`, [E]),
+      pool.query(`SELECT punto, COALESCE(-SUM(monto) FILTER (WHERE tipo IN ('Cobro','Anulación')),0) AS ventas, COUNT(*) FILTER (WHERE tipo='Cobro') AS n,
+          COALESCE(SUM(monto) FILTER (WHERE tipo='Recarga'),0) AS rec, MAX(t) AS ultimo
+        FROM movimientos WHERE evento_id = $1 GROUP BY punto ORDER BY 2 DESC, 4 DESC`, [E]),
+      pool.query(`SELECT op, COALESCE(-SUM(monto) FILTER (WHERE tipo IN ('Cobro','Anulación')),0) AS ventas, COALESCE(SUM(monto) FILTER (WHERE tipo='Recarga'),0) AS rec,
+          COUNT(*) AS n, MAX(t) AS ultimo FROM movimientos WHERE evento_id = $1 GROUP BY op ORDER BY MAX(t) DESC LIMIT 50`, [E]),
+      pool.query(`SELECT to_char(date_trunc('hour', t AT TIME ZONE $2), 'YYYY-MM-DD"T"HH24') AS h,
+          COALESCE(SUM(monto) FILTER (WHERE tipo='Recarga'),0) AS rec, COALESCE(-SUM(monto) FILTER (WHERE tipo IN ('Cobro','Anulación')),0) AS ventas
+        FROM movimientos WHERE evento_id = $1 AND t > now() - interval '24 hours' GROUP BY 1 ORDER BY 1`, [E, zona]),
+      pool.query('SELECT id, t, tipo, cod, monto, cort, punto, op, met, anula, motivo, turno_id, detalle FROM movimientos WHERE evento_id = $1 ORDER BY id DESC LIMIT 25', [E]),
+      pool.query(`SELECT COALESCE(-SUM(monto) FILTER (WHERE tipo IN ('Cobro','Anulación')),0) AS ventas, COUNT(*) FILTER (WHERE tipo='Cobro') AS n
+        FROM movimientos WHERE evento_id = $1 AND t > now() - interval '15 minutes'`, [E]),
+    ]);
+    const t = tot.rows[0], ms = (d) => (d ? new Date(d).getTime() : null);
     res.json({
-      total: sum.reduce((a, x) => a + Number(x.n), 0), sumas,
-      movs: L.map((m) => ({ ...m, id: Number(m.id), anula: m.anula ? Number(m.anula) : null, t: new Date(m.t).getTime(), monto: aUnidades(m.monto) })),
+      ahora: Date.now(),
+      total: { rec: aUnidades(t.rec), nRec: Number(t.n_rec), ventas: aUnidades(t.ventas), nCob: Number(t.n_cob), dev: aUnidades(t.dev), saldo: aUnidades(t.saldo), activas: Number(t.activas) },
+      ritmo: { ventas: aUnidades(ritmo.rows[0].ventas), n: Number(ritmo.rows[0].n) },
+      puntos: pts.rows.map((x) => ({ punto: x.punto, ventas: aUnidades(x.ventas), n: Number(x.n), rec: aUnidades(x.rec), ultimo: ms(x.ultimo) })),
+      operadores: ops.rows.map((x) => ({ op: x.op, ventas: aUnidades(x.ventas), rec: aUnidades(x.rec), n: Number(x.n), ultimo: ms(x.ultimo) })),
+      horas: hrs.rows.map((x) => ({ h: x.h, rec: aUnidades(x.rec), ventas: aUnidades(x.ventas) })),
+      ultimos: ult.rows.map(fmtMov),
     });
+  }));
+
+  // ---------- conciliación ----------
+  // Manilla por manilla: la suma de sus movimientos debe dar su saldo (y la del crédito incluido, su cortesía).
+  async function conciliar(E) {
+    const { rows } = await pool.query(`SELECT m.cod, m.est, m.cli, m.saldo, m.cortesia,
+        COALESCE(x.suma, 0) AS suma, COALESCE(x.cort, 0) AS cort, COALESCE(x.n, 0) AS n
+      FROM manillas m LEFT JOIN (SELECT cod, SUM(monto) AS suma, SUM(cort) AS cort, COUNT(*) AS n FROM movimientos WHERE evento_id = $1 GROUP BY cod) x ON x.cod = m.cod
+      WHERE m.evento_id = $1 ORDER BY m.cod`, [E]);
+    const mal = rows.filter((r) => Number(r.suma) !== Number(r.saldo) || Number(r.cort) !== Number(r.cortesia));
+    const huerf = (await pool.query('SELECT DISTINCT cod FROM movimientos v WHERE evento_id = $1 AND NOT EXISTS (SELECT 1 FROM manillas m WHERE m.evento_id = v.evento_id AND m.cod = v.cod)', [E])).rows.map((r) => r.cod);
+    const tot = rows.reduce((a, r) => ({ saldo: a.saldo + Number(r.saldo), suma: a.suma + Number(r.suma) }), { saldo: 0, suma: 0 });
+    return {
+      revisadas: rows.length, conMovimientos: rows.filter((r) => Number(r.n) > 0).length, ok: !mal.length && !huerf.length,
+      saldoTotal: aUnidades(tot.saldo), sumaMovimientos: aUnidades(tot.suma),
+      diferencias: mal.map((r) => ({ cod: r.cod, est: r.est, cli: r.cli, saldo: aUnidades(r.saldo), suma: aUnidades(r.suma), dif: aUnidades(Number(r.saldo) - Number(r.suma)),
+        cortesia: aUnidades(r.cortesia), sumaCort: aUnidades(r.cort), n: Number(r.n) })),
+      sinManilla: huerf,
+    };
+  }
+  app.get('/api/conciliacion', puede('reportes'), h(async (req, res) => res.json(await conciliar(evId(req)))));
+
+  // ---------- reporte en Excel (.xlsx) ----------
+  app.get('/api/reporte.xlsx', puede('reportes'), h(async (req, res) => {
+    const E = evId(req), ev = req.ev;
+    const zona = (await pool.query('SELECT zona FROM config WHERE id = 1')).rows[0].zona;
+    const p = [E, zona], cond = ['evento_id = $1', '$2::text IS NOT NULL'];
+    const f = String(req.query.fecha || '');
+    if (/^\d{4}-\d{2}-\d{2}$/.test(f)) { p.push(f); cond.push(`t >= ($3::date::timestamp AT TIME ZONE $2) AND t < (($3::date + 1)::timestamp AT TIME ZONE $2)`); }
+    const W = 'WHERE ' + cond.join(' AND ');
+    const q = async (sql) => (await pool.query(sql, p)).rows;
+    const u = (c) => aUnidades(c);
+    const movs = await q(`SELECT id, to_char(t AT TIME ZONE $2, 'YYYY-MM-DD') AS fecha, to_char(t AT TIME ZONE $2, 'HH24:MI:SS') AS hora, tipo, cod, monto, cort, punto, op, met, motivo, anula, detalle
+      FROM movimientos ${W} ORDER BY id LIMIT 200000`);
+    const tipos = await q(`SELECT tipo, COUNT(*) AS n, SUM(monto) AS total FROM movimientos ${W} GROUP BY tipo ORDER BY tipo`);
+    const metodos = await q(`SELECT COALESCE(met, '—') AS met, COUNT(*) AS n, SUM(monto) AS total FROM movimientos ${W} AND tipo = 'Recarga' GROUP BY 1 ORDER BY 3 DESC`);
+    const puntosR = await q(`SELECT punto, COUNT(*) FILTER (WHERE tipo='Cobro') AS n, COALESCE(-SUM(monto) FILTER (WHERE tipo IN ('Cobro','Anulación')),0) AS ventas,
+      COALESCE(SUM(monto) FILTER (WHERE tipo='Recarga'),0) AS rec FROM movimientos ${W} GROUP BY punto ORDER BY 3 DESC`);
+    const opsR = await q(`SELECT op, COUNT(*) AS n, COALESCE(SUM(monto) FILTER (WHERE tipo='Recarga'),0) AS rec, COALESCE(-SUM(monto) FILTER (WHERE tipo IN ('Cobro','Anulación')),0) AS ventas,
+      COALESCE(-SUM(monto) FILTER (WHERE tipo='Devolución'),0) AS dev FROM movimientos ${W} GROUP BY op ORDER BY op`);
+    // Productos: desde el detalle de los cobros no anulados.
+    const anulados = new Set(movs.filter((m) => m.anula).map((m) => Number(m.anula)));
+    const prod = new Map();
+    for (const m of movs) {
+      if (m.tipo !== 'Cobro' || !Array.isArray(m.detalle) || anulados.has(Number(m.id))) continue;
+      for (const d of m.detalle) {
+        const k = m.punto + '\u0000' + d.nombre, x = prod.get(k) || { punto: m.punto, nombre: d.nombre, cant: 0, total: 0 };
+        x.cant += d.cant; x.total += d.cant * d.precio; prod.set(k, x);
+      }
+    }
+    const conc = await conciliar(E);
+    const est = await pool.query('SELECT COUNT(*) FILTER (WHERE est=$2) AS activas, COUNT(*) AS todas, COALESCE(SUM(saldo),0) AS saldo, COALESCE(SUM(cortesia),0) AS cort FROM manillas WHERE evento_id = $1', [E, 'Activa']);
+    const T = (t) => Number((tipos.find((x) => x.tipo === t) || { total: 0 }).total);
+    const ventas = -(T('Cobro') + T('Anulación'));
+    const hojas = [
+      { nombre: 'Resumen', filas: [['Concepto', 'Valor'],
+        ['Evento', ev.nombre], ['Lugar', ev.lugar || '—'], ['Moneda', ev.moneda], ['Período', f || 'Todo el evento'], ['Generado', new Date().toLocaleString('es-BO', { timeZone: zona })],
+        ['Recargas', u(T('Recarga'))], ['Ventas netas (cobros − anulaciones)', u(ventas)], ['Devoluciones', u(-T('Devolución'))],
+        ['Ajustes', u(T('Ajuste'))], ['Crédito incluido otorgado', u(T('Crédito'))], ['Saldo vencido', u(-T('Vencimiento'))],
+        ['Saldo actual en manillas', u(est.rows[0].saldo)], ['  de eso, crédito incluido', u(est.rows[0].cort)],
+        ['Manillas activas / registradas', `${est.rows[0].activas} / ${est.rows[0].todas}`],
+        ['Conciliación', conc.ok ? 'OK: todas las manillas cuadran' : `${conc.diferencias.length} manilla(s) con diferencia`]] },
+      { nombre: 'Movimientos', filas: [['N°', 'Fecha', 'Hora', 'Tipo', 'Manilla', 'Monto', 'De eso, crédito incluido', 'Punto', 'Operador', 'Método', 'Motivo', 'Anula al N°', 'Productos']]
+        .concat(movs.map((m) => [Number(m.id), m.fecha, m.hora, m.tipo, m.cod, u(m.monto), u(m.cort || 0), m.punto, m.op, m.met || '', m.motivo || '', m.anula ? Number(m.anula) : '',
+          Array.isArray(m.detalle) ? m.detalle.map((d) => `${d.cant}× ${d.nombre}`).join(', ') : ''])) },
+      { nombre: 'Medios de pago', filas: [['Método', 'Recargas', 'Total']].concat(metodos.map((x) => [x.met, Number(x.n), u(x.total)])) },
+      { nombre: 'Productos', filas: [['Punto', 'Producto', 'Cantidad', 'Total']].concat([...prod.values()].sort((a, b) => b.total - a.total).map((x) => [x.punto, x.nombre, x.cant, x.total])) },
+      { nombre: 'Por punto', filas: [['Punto', 'Cobros', 'Ventas netas', 'Recargas']].concat(puntosR.map((x) => [x.punto, Number(x.n), u(x.ventas), u(x.rec)])) },
+      { nombre: 'Por operador', filas: [['Operador', 'Operaciones', 'Recargas', 'Ventas netas', 'Devoluciones']].concat(opsR.map((x) => [x.op, Number(x.n), u(x.rec), u(x.ventas), u(x.dev)])) },
+      { nombre: 'Devoluciones', filas: [['N°', 'Fecha', 'Hora', 'Manilla', 'Monto', 'Operador', 'Motivo']]
+        .concat(movs.filter((m) => m.tipo === 'Devolución').map((m) => [Number(m.id), m.fecha, m.hora, m.cod, u(-m.monto), m.op, m.motivo || ''])) },
+      { nombre: 'Conciliación', filas: [['Manilla', 'Estado', 'Titular', 'Saldo', 'Suma de movimientos', 'Diferencia', 'Movimientos']]
+        .concat(conc.diferencias.length ? conc.diferencias.map((d) => [d.cod, d.est, d.cli || '', d.saldo, d.suma, d.dif, d.n])
+          : [[`Todo cuadra: ${conc.revisadas} manillas revisadas. Saldo total ${conc.saldoTotal} = suma de movimientos ${conc.sumaMovimientos}.`]]) },
+    ];
+    await aud(req, 'Descargó reporte Excel', `${f || 'todo el evento'} · ${movs.length} movimientos`);
+    const nombre = `reporte-${ev.nombre.replace(/[^\w-]+/g, '_')}-${f || new Date().toISOString().slice(0, 10)}.xlsx`;
+    res.set('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.set('Content-Disposition', `attachment; filename="${nombre}"`);
+    res.send(XLSX.escribir(hojas));
   }));
 
   // ---------- eventos ----------
   function fmtEvento(e) {
-    return { id: Number(e.id), nombre: e.nombre, inicio: new Date(e.inicio).getTime(), fin: e.fin ? new Date(e.fin).getTime() : null, abrio: e.abrio, cerro: e.cerro };
+    return {
+      id: Number(e.id), nombre: e.nombre, lugar: e.lugar || '', moneda: e.moneda,
+      inicio: new Date(e.inicio).getTime(), fin: e.fin ? new Date(e.fin).getTime() : null, abrio: e.abrio, cerro: e.cerro,
+      limCobro: aUnidades(e.lim_cobro || 0), pol: { devolver: e.pol_devolver, mantener: e.pol_mantener, cerrar: e.pol_cerrar },
+      vence: e.vence, venceEn: e.vence_en ? new Date(e.vence_en).getTime() : null, vencido: e.vencido ? new Date(e.vencido).getTime() : null,
+      ipass: e.ipass_id ? { id: e.ipass_id, org: e.ipass_org || '', estado: e.ipass_estado || '', activo: !!e.ipass_activo,
+        sync: e.ipass_sync ? new Date(e.ipass_sync).getTime() : null, funciones: e.funciones || [] } : null,
+    };
   }
-  // Lista de eventos con sus totales (ventas netas = cobros − anulaciones).
-  app.get('/api/eventos', puede('reportes'), h(async (_req, res) => {
+  async function eventoPermitido(req, id) {
+    const ev = (await eventosDe(req.u)).find((e) => Number(e.id) === Number(id));
+    if (!ev) throw new Fallo(404, 'Evento no encontrado.');
+    return ev;
+  }
+  // Lista de eventos (los del usuario) con sus totales (ventas netas = cobros − anulaciones).
+  app.get('/api/eventos', puede('reportes', false), h(async (req, res) => {
+    const ids = (await eventosDe(req.u)).map((e) => Number(e.id));
     const { rows } = await pool.query(`SELECT e.*,
         COALESCE(SUM(m.monto) FILTER (WHERE m.tipo='Recarga'),0) AS rec,
         COALESCE(-SUM(m.monto) FILTER (WHERE m.tipo IN ('Cobro','Anulación')),0) AS ventas,
         COALESCE(-SUM(m.monto) FILTER (WHERE m.tipo='Devolución'),0) AS dev,
         COUNT(m.id) FILTER (WHERE m.tipo='Cobro') AS n_cobros,
-        COUNT(DISTINCT m.cod) AS manillas
+        COUNT(DISTINCT m.cod) AS manillas,
+        (SELECT COALESCE(SUM(saldo),0) FROM manillas x WHERE x.evento_id = e.id) AS saldo
       FROM eventos e LEFT JOIN movimientos m ON m.evento_id = e.id
-      GROUP BY e.id ORDER BY e.id DESC LIMIT 200`);
-    res.json(rows.map((e) => ({ ...fmtEvento(e), rec: aUnidades(e.rec), ventas: aUnidades(e.ventas), dev: aUnidades(e.dev), nCobros: Number(e.n_cobros), manillas: Number(e.manillas) })));
+      WHERE e.id = ANY($1::bigint[])
+      GROUP BY e.id ORDER BY (e.fin IS NULL) DESC, e.id DESC LIMIT 200`, [ids]);
+    res.json(rows.map((e) => ({ ...fmtEvento(e), rec: aUnidades(e.rec), ventas: aUnidades(e.ventas), dev: aUnidades(e.dev), saldo: aUnidades(e.saldo), nCobros: Number(e.n_cobros), manillas: Number(e.manillas) })));
   }));
-  app.post('/api/eventos', puede('eventos'), h(async (req, res) => {
+
+  // Crear un evento. Opcionalmente copia puntos, productos, tipos de cliente y métodos de otro evento.
+  app.post('/api/eventos', puede('eventos', false), h(async (req, res) => {
     const nombre = texto(req.body.nombre, 'El nombre del evento', 60);
-    try {
-      await pool.query('INSERT INTO eventos (nombre, abrio) VALUES ($1, $2)', [nombre, req.u.nombre]);
-    } catch (e) {
-      if (e.code === '23505') throw new Fallo(409, 'Ya hay un evento abierto. Ciérralo antes de abrir otro.');
-      throw e;
-    }
-    await auditar(req.u.nombre, 'Abrió evento', nombre);
-    res.status(201).json({ ok: true });
+    const lugar = opcional(req.body.lugar, 80);
+    const moneda = req.body.moneda ? texto(req.body.moneda, 'La moneda', 5) : 'Bs';
+    const copiar = req.body.copiarDe ? await eventoPermitido(req, req.body.copiarDe) : null;
+    const ev = await tx(async (c) => {
+      const e = (await c.query(`INSERT INTO eventos (nombre, lugar, moneda, abrio, secreto) VALUES ($1, $2, $3, $4,
+          md5(random()::text || clock_timestamp()::text) || md5(clock_timestamp()::text || random()::text)) RETURNING *`, [nombre, lugar, moneda, req.u.nombre])).rows[0];
+      const id = Number(e.id);
+      // Quien lo crea queda asignado, y también los administradores.
+      await c.query("INSERT INTO usuarios_eventos (usuario_id, evento_id) SELECT id, $2 FROM usuarios WHERE id = $1 OR rol = 'admin' ON CONFLICT DO NOTHING", [req.u.id, id]);
+      if (copiar) {
+        const o = Number(copiar.id);
+        await c.query('INSERT INTO puntos (evento_id, nombre, creado, tipo, ubicacion, abierto) SELECT $1, nombre, creado, tipo, ubicacion, abierto FROM puntos WHERE evento_id = $2', [id, o]);
+        await c.query('INSERT INTO puntos_usuarios (evento_id, punto, usuario_id) SELECT $1, punto, usuario_id FROM puntos_usuarios WHERE evento_id = $2', [id, o]);
+        await c.query('INSERT INTO productos (evento_id, punto, nombre, precio, restringido, stock, stock_min, creado) SELECT $1, punto, nombre, precio, restringido, stock, stock_min, creado FROM productos WHERE evento_id = $2', [id, o]);
+        await c.query('INSERT INTO tipos (evento_id, nombre, tope_diario, restringido, credito, creado) SELECT $1, nombre, tope_diario, restringido, credito, creado FROM tipos WHERE evento_id = $2', [id, o]);
+        await c.query('INSERT INTO metodos (evento_id, nombre, creado) SELECT $1, nombre, creado FROM metodos WHERE evento_id = $2', [id, o]);
+        await c.query('UPDATE eventos SET lim_cobro = $2, pol_devolver = $3, pol_mantener = $4, pol_cerrar = $5, vence = $6 WHERE id = $1',
+          [id, copiar.lim_cobro, copiar.pol_devolver, copiar.pol_mantener, copiar.pol_cerrar, copiar.vence]);
+        await c.query('INSERT INTO usuarios_eventos (usuario_id, evento_id) SELECT usuario_id, $1 FROM usuarios_eventos WHERE evento_id = $2 ON CONFLICT DO NOTHING', [id, o]);
+      }
+      await auditar(req.u.nombre, 'Creó evento', nombre + (copiar ? ` (configuración copiada de ${copiar.nombre})` : ''), c, id);
+      return (await c.query('SELECT * FROM eventos WHERE id = $1', [id])).rows[0];
+    });
+    // Quien lo crea pasa a trabajar en el evento nuevo.
+    await pool.query('UPDATE sesiones SET evento_id = $2 WHERE token_hash = $1', [req.u.token, ev.id]);
+    res.status(201).json(fmtEvento(ev));
   }));
-  app.post('/api/eventos/cerrar', puede('eventos'), h(async (req, res) => {
-    const r = await pool.query('UPDATE eventos SET fin = now(), cerro = $1 WHERE fin IS NULL RETURNING nombre', [req.u.nombre]);
-    if (!r.rowCount) throw new Fallo(409, 'No hay ningún evento abierto.');
-    await auditar(req.u.nombre, 'Cerró evento', r.rows[0].nombre);
+
+  // Datos y configuración del evento: nombre, lugar, moneda, límites, políticas de cierre y vencimiento.
+  app.put('/api/eventos/:id', puede('configurar', false), h(async (req, res) => {
+    const ev = await eventoPermitido(req, req.params.id);
+    const b = req.body || {}, cambios = [], set = [], p = [Number(ev.id)];
+    const poner = (col, v, etiqueta) => { p.push(v); set.push(`${col} = $${p.length}`); cambios.push(`${etiqueta}: ${v === null ? '—' : v}`); };
+    if (ev.ipass_id && ((b.nombre !== undefined && String(b.nombre).trim() !== ev.nombre) || (b.lugar !== undefined && String(b.lugar).trim() !== ev.lugar))) {
+      throw new Fallo(409, 'Este evento viene de iPass: su nombre y lugar se cambian en iPass.');
+    }
+    if (b.nombre !== undefined) poner('nombre', texto(b.nombre, 'El nombre del evento', 60), 'nombre');
+    if (b.lugar !== undefined) poner('lugar', opcional(b.lugar, 80), 'lugar');
+    if (b.moneda !== undefined) poner('moneda', texto(b.moneda, 'La moneda', 5), 'moneda');
+    if (b.limCobro !== undefined) poner('lim_cobro', aCentavosOpc(b.limCobro), 'monto máximo por cobro (centavos)');
+    if (b.pol) for (const k of ['devolver', 'mantener', 'cerrar']) if (typeof b.pol[k] === 'boolean') poner('pol_' + k, b.pol[k], 'permite ' + k);
+    if (b.vence !== undefined) {
+      if (!VENCE.includes(b.vence)) throw new Fallo(400, 'Política de vencimiento no válida.');
+      poner('vence', b.vence, 'vencimiento');
+    }
+    if (b.venceEn !== undefined) {
+      const f = b.venceEn === null || b.venceEn === '' ? null : new Date(b.venceEn);
+      if (f && Number.isNaN(f.getTime())) throw new Fallo(400, 'La fecha de vencimiento no es válida.');
+      poner('vence_en', f, 'vence el');
+    }
+    if (!set.length) return res.json(fmtEvento(ev));
+    const r = await pool.query(`UPDATE eventos SET ${set.join(', ')} WHERE id = $1 RETURNING *`, p);
+    await auditar(req.u.nombre, 'Cambió configuración del evento', `${ev.nombre} · ${cambios.join(' · ')}`, pool, ev.id);
+    res.json(fmtEvento(r.rows[0]));
+  }));
+
+  // Cerrar un evento: ya no acepta operaciones. Si su política lo indica, vence el saldo.
+  app.post('/api/eventos/:id/cerrar', puede('eventos', false), h(async (req, res) => {
+    const ev = await eventoPermitido(req, req.params.id);
+    const r = await tx(async (c) => {
+      const e = (await c.query('SELECT * FROM eventos WHERE id = $1 FOR UPDATE', [ev.id])).rows[0];
+      if (e.fin) throw new Fallo(409, 'Ese evento ya está cerrado.');
+      const v = e.vence !== 'no' && !e.vencido ? await vencerSaldos(c, e, req.u.nombre) : null;
+      await c.query('UPDATE eventos SET fin = now(), cerro = $2 WHERE id = $1', [e.id, req.u.nombre]);
+      await auditar(req.u.nombre, 'Cerró evento', e.nombre + (v ? ` · venció ${aUnidades(v.total)} en ${v.n} manillas` : ''), c, e.id);
+      return v;
+    });
+    res.json({ ok: true, vencido: r ? { n: r.n, total: aUnidades(r.total) } : null });
+  }));
+  app.post('/api/eventos/:id/reabrir', puede('configurar', false), h(async (req, res) => {
+    const ev = await eventoPermitido(req, req.params.id);
+    if (!ev.fin) throw new Fallo(409, 'Ese evento ya está abierto.');
+    await pool.query('UPDATE eventos SET fin = NULL, cerro = NULL WHERE id = $1', [ev.id]);
+    await auditar(req.u.nombre, 'Reabrió evento', ev.nombre, pool, ev.id);
     res.json({ ok: true });
   }));
+
+  // ---------- integración con iPass (docs/integracion-ipass.md) ----------
+  const IP = opciones.ipass || {};
+  const ipassOk = () => Boolean(IP.url && IP.secreto);
+  const MONEDAS = { BOB: 'Bs', USD: '$us' };
+  async function pedirIpass(ruta) {
+    if (!ipassOk()) throw new Fallo(503, 'La conexión con iPass no está configurada (IPASS_URL e IPASS_SECRET).');
+    let r;
+    try {
+      r = await fetch(IP.url.replace(/\/+$/, '') + ruta, { headers: { Authorization: 'Bearer ' + IP.secreto, Accept: 'application/json' }, signal: AbortSignal.timeout(10000) });
+    } catch { throw new Fallo(502, 'No se pudo conectar con iPass. Revisa la conexión e intenta de nuevo.'); }
+    if (r.status === 401) throw new Fallo(502, 'iPass rechazó la clave de conexión (IPASS_SECRET).');
+    let body = null;
+    try { body = await r.json(); } catch { /* sin cuerpo */ }
+    return { status: r.status, body };
+  }
+  function leerEventoIpass(b) {
+    if (!b || typeof b !== 'object') throw new Fallo(400, 'Evento inválido.');
+    const id = String(b.id ?? '').trim();
+    if (!id || id.length > 64) throw new Fallo(400, 'Falta el id del evento de iPass.');
+    const titulo = String(b.titulo ?? '').trim().slice(0, 60);
+    if (!titulo) throw new Fallo(400, 'Falta el título del evento.');
+    const fecha = (x) => { const d = x ? new Date(x) : null; return d && !Number.isNaN(d.getTime()) ? d.toISOString() : null; };
+    const funciones = (Array.isArray(b.funciones) ? b.funciones : []).slice(0, 300).map((f) => ({
+      id: String(f?.id ?? '').slice(0, 64), inicio: fecha(f?.inicio), fin: fecha(f?.fin),
+      recinto: String(f?.recinto ?? '').trim().slice(0, 80), ciudad: String(f?.ciudad ?? '').trim().slice(0, 60), cancelada: Boolean(f?.cancelada),
+    })).sort((x, y) => String(x.inicio).localeCompare(String(y.inicio)));
+    const f0 = funciones.find((f) => !f.cancelada) || funciones[0];
+    const estado = String(b.estado ?? '').slice(0, 20);
+    return {
+      id, titulo, estado, funciones,
+      activo: b.cashless === true && estado !== 'CANCELLED',
+      moneda: MONEDAS[b.moneda] || String(b.moneda || 'Bs').slice(0, 5),
+      org: String(b.organizador?.nombre ?? '').trim().slice(0, 80),
+      lugar: f0 ? [f0.recinto, f0.ciudad].filter(Boolean).join(' · ').slice(0, 80) : '',
+    };
+  }
+  const ESTADO_IPASS = { DRAFT: 'borrador', PENDING_REVIEW: 'en revisión', PUBLISHED: 'publicado', CANCELLED: 'cancelado' };
+  // Crea o actualiza el evento que viene de iPass. Nunca borra: un evento puede tener saldo en manillas.
+  async function aplicarEventoIpass(c, d, quien) {
+    const e = (await c.query('SELECT * FROM eventos WHERE ipass_id = $1 FOR UPDATE', [d.id])).rows[0];
+    if (!e) {
+      if (!d.activo) return { accion: 'ignorado', eventoId: null };
+      const n = (await c.query(`INSERT INTO eventos (nombre, lugar, moneda, abrio, secreto, ipass_id, ipass_org, ipass_estado, ipass_activo, ipass_sync, funciones)
+          VALUES ($1, $2, $3, 'iPass', md5(random()::text || clock_timestamp()::text) || md5(clock_timestamp()::text || random()::text), $4, $5, $6, TRUE, now(), $7)
+          RETURNING id`, [d.titulo, d.lugar, d.moneda, d.id, d.org, d.estado, JSON.stringify(d.funciones)])).rows[0];
+      await c.query("INSERT INTO usuarios_eventos (usuario_id, evento_id) SELECT id, $1 FROM usuarios WHERE rol = 'admin' ON CONFLICT DO NOTHING", [n.id]);
+      await auditar(quien, 'Evento recibido de iPass', `${d.titulo}${d.org ? ' · ' + d.org : ''} · ${d.funciones.length} función(es)`, c, n.id);
+      return { accion: 'creado', eventoId: Number(n.id) };
+    }
+    const igual = (await c.query(`SELECT nombre = $2 AND lugar = $3 AND ipass_org IS NOT DISTINCT FROM $4 AND ipass_estado IS NOT DISTINCT FROM $5
+        AND ipass_activo IS NOT DISTINCT FROM $6 AND funciones = $7::jsonb AS igual FROM eventos WHERE id = $1`,
+      [e.id, d.titulo, d.lugar, d.org, d.estado, d.activo, JSON.stringify(d.funciones)])).rows[0].igual;
+    await c.query(`UPDATE eventos SET nombre = $2, lugar = $3, ipass_org = $4, ipass_estado = $5, ipass_activo = $6, funciones = $7, ipass_sync = now() WHERE id = $1`,
+      [e.id, d.titulo, d.lugar, d.org, d.estado, d.activo, JSON.stringify(d.funciones)]);
+    if (igual) return { accion: 'sin cambios', eventoId: Number(e.id) };
+    let cerro = false;
+    if (!d.activo && !e.fin) {
+      const mov = await c.query('SELECT 1 FROM movimientos WHERE evento_id = $1 LIMIT 1', [e.id]);
+      if (!mov.rowCount) { await c.query("UPDATE eventos SET fin = now(), cerro = 'iPass' WHERE id = $1", [e.id]); cerro = true; }
+    }
+    const det = [d.titulo, ESTADO_IPASS[d.estado] || d.estado, d.activo ? null : (d.estado === 'CANCELLED' ? 'cancelado en iPass' : 'ya no usa cashless'), cerro ? 'cerrado (sin movimientos)' : null];
+    await auditar(quien, 'Evento actualizado desde iPass', det.filter(Boolean).join(' · '), c, e.id);
+    return { accion: 'actualizado', eventoId: Number(e.id) };
+  }
+
+  // Aviso de iPass (webhook), firmado con la clave compartida.
+  app.post('/api/integracion/ipass/eventos', h(async (req, res) => {
+    if (!ipassOk()) throw new Fallo(503, 'La conexión con iPass no está configurada.');
+    const fecha = String(req.get('x-ipass-fecha') || ''), firma = String(req.get('x-ipass-firma') || '');
+    const t = Number(fecha);
+    if (!fecha || !Number.isFinite(t) || Math.abs(Date.now() - t) > 5 * 60 * 1000) throw new Fallo(401, 'Fecha del aviso fuera de rango.');
+    const esperada = 'sha256=' + crypto.createHmac('sha256', IP.secreto).update(fecha + '.').update(req.raw || Buffer.alloc(0)).digest('hex');
+    const a = Buffer.from(firma), b = Buffer.from(esperada);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) throw new Fallo(401, 'Firma inválida.');
+    const d = leerEventoIpass(req.body);
+    res.json({ ok: true, ...(await tx((c) => aplicarEventoIpass(c, d, 'iPass'))) });
+  }));
+
+  // Estado de la conexión y sincronización manual (trae todos los eventos con cashless de iPass).
+  app.get('/api/integracion/ipass', puede('configurar', false), h(async (_req, res) => {
+    const u = (await pool.query("SELECT max(ipass_sync) AS u, count(*) AS n FROM eventos WHERE ipass_id IS NOT NULL")).rows[0];
+    let host = '';
+    try { host = IP.url ? new URL(IP.url).host : ''; } catch { /* url inválida */ }
+    res.json({ configurado: ipassOk(), host, eventos: Number(u.n), ultima: u.u ? new Date(u.u).getTime() : null });
+  }));
+  app.post('/api/integracion/ipass/sincronizar', puede('configurar', false), h(async (req, res) => {
+    const r = await pedirIpass('/api/integracion/cashless/eventos');
+    if (r.status !== 200 || !Array.isArray(r.body?.eventos)) throw new Fallo(502, 'iPass no devolvió la lista de eventos.');
+    const cuenta = { creado: 0, actualizado: 0, 'sin cambios': 0, ignorado: 0, errores: 0 };
+    for (const b of r.body.eventos.slice(0, 1000)) {
+      try { cuenta[(await tx((c) => aplicarEventoIpass(c, leerEventoIpass(b), req.u.nombre))).accion]++; } catch { cuenta.errores++; }
+    }
+    await auditar(req.u.nombre, 'Sincronizó con iPass', `${cuenta.creado} nuevos · ${cuenta.actualizado} actualizados · ${cuenta['sin cambios']} sin cambios${cuenta.errores ? ' · ' + cuenta.errores + ' con error' : ''}`);
+    res.json({ ok: true, ...cuenta });
+  }));
+
+  // Operadores asignados a un evento.
+  app.get('/api/eventos/:id/usuarios', puede('configurar', false), h(async (req, res) => {
+    const ev = await eventoPermitido(req, req.params.id);
+    const { rows } = await pool.query('SELECT usuario_id FROM usuarios_eventos WHERE evento_id = $1', [ev.id]);
+    res.json(rows.map((r) => r.usuario_id));
+  }));
+  app.put('/api/eventos/:id/usuarios', puede('configurar', false), h(async (req, res) => {
+    const ev = await eventoPermitido(req, req.params.id);
+    if (!Array.isArray(req.body.ids)) throw new Fallo(400, 'Indica los usuarios del evento.');
+    const ids = [...new Set(req.body.ids.map(String))];
+    const r = await tx(async (c) => {
+      const val = (await c.query('SELECT id, nombre, rol FROM usuarios WHERE id = ANY($1::text[])', [ids])).rows;
+      // Los administradores siempre ven todos los eventos.
+      const admins = (await c.query("SELECT id FROM usuarios WHERE rol = 'admin'")).rows.map((x) => x.id);
+      const final = [...new Set([...val.map((x) => x.id), ...admins])];
+      await c.query('DELETE FROM usuarios_eventos WHERE evento_id = $1', [ev.id]);
+      await c.query('INSERT INTO usuarios_eventos (usuario_id, evento_id) SELECT unnest($1::text[]), $2', [final, ev.id]);
+      // Las sesiones abiertas en este evento de quienes ya no están asignados pierden el acceso.
+      await c.query('UPDATE sesiones SET evento_id = NULL WHERE evento_id = $1 AND NOT (usuario_id = ANY($2::text[]))', [ev.id, final]);
+      await auditar(req.u.nombre, 'Asignó operadores al evento', `${ev.nombre}: ${val.map((x) => x.nombre).join(', ') || 'solo administradores'}`, c, ev.id);
+      return final;
+    });
+    res.json(r);
+  }));
+
+  // ---------- vencimiento de saldo ----------
+  // Deja un movimiento «Vencimiento» por cada manilla con saldo que vence (todo o solo el crédito incluido).
+  async function vencerSaldos(c, e, quien) {
+    const todo = e.vence === 'todo';
+    const L = (await c.query(`SELECT cod, saldo, cortesia FROM manillas WHERE evento_id = $1 AND ${todo ? 'saldo' : 'cortesia'} > 0 ORDER BY cod FOR UPDATE`, [e.id])).rows;
+    let total = 0;
+    for (const m of L) {
+      const monto = todo ? Number(m.saldo) : Number(m.cortesia), cort = Number(m.cortesia);
+      await c.query('UPDATE manillas SET saldo = saldo - $3, cortesia = 0 WHERE evento_id = $1 AND cod = $2', [e.id, m.cod, monto]);
+      await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,cort,punto,op,motivo) VALUES ($1,'Vencimiento',$2,$3,$4,'Caja',$5,$6)",
+        [e.id, m.cod, -monto, -cort, quien, todo ? 'Venció el saldo del evento' : 'Venció el crédito incluido']);
+      total += monto;
+    }
+    await c.query('UPDATE eventos SET vencido = now() WHERE id = $1', [e.id]);
+    return { n: L.length, total };
+  }
+  // Vencimiento por fecha: se revisa cada minuto.
+  async function vencerPorFecha() {
+    const L = (await pool.query("SELECT id FROM eventos WHERE vence <> 'no' AND vence_en IS NOT NULL AND vence_en <= now() AND vencido IS NULL")).rows;
+    for (const { id } of L) {
+      await tx(async (c) => {
+        const e = (await c.query('SELECT * FROM eventos WHERE id = $1 FOR UPDATE', [id])).rows[0];
+        if (e.vencido) return;
+        const v = await vencerSaldos(c, e, 'Sistema');
+        await auditar('Sistema', 'Venció el saldo por fecha', `${e.nombre} · ${aUnidades(v.total)} en ${v.n} manillas`, c, e.id);
+      });
+    }
+  }
+  app.vencerPorFecha = vencerPorFecha;
+  if (opciones.tareas) setInterval(() => vencerPorFecha().catch((e) => console.error('Vencimiento:', e.message)), 60000).unref();
 
   // ---------- turnos de caja ----------
   function fmtTurno(t) {
     return {
-      id: Number(t.id), usuario: t.usuario, usuario_id: t.usuario_id,
+      id: Number(t.id), usuario: t.usuario, usuario_id: t.usuario_id, evento_id: Number(t.evento_id),
       abierto: new Date(t.abierto).getTime(), cerrado: t.cerrado ? new Date(t.cerrado).getTime() : null,
       inicial: aUnidades(t.inicial),
       esperado: t.esperado == null ? null : aUnidades(t.esperado),
@@ -330,18 +763,23 @@ function crearApp(pool) {
     const { rows } = await c.query('SELECT * FROM turnos WHERE usuario_id = $1 AND cerrado IS NULL', [usuarioId]);
     return rows[0] || null;
   }
-  // El perfil Caja necesita un turno abierto para mover efectivo.
-  async function turnoRequerido(c, u) {
-    const t = await turnoAbierto(c, u.id);
-    if (!t && u.rol === 'caja') throw new Fallo(409, 'Abre tu turno de caja antes de recargar o devolver saldo.');
+  // El perfil Caja necesita un turno abierto en este evento para mover efectivo.
+  async function turnoRequerido(c, req) {
+    const t = await turnoAbierto(c, req.u.id);
+    if (t && Number(t.evento_id) !== evId(req)) {
+      if (req.u.rol === 'caja') throw new Fallo(409, 'Tu turno de caja está abierto en otro evento. Ciérralo antes de operar aquí.');
+      return null;
+    }
+    if (!t && req.u.rol === 'caja') throw new Fallo(409, 'Abre tu turno de caja antes de recargar o devolver saldo.');
     return t;
   }
 
   app.post('/api/turno/abrir', puede('turno'), h(async (req, res) => {
+    abierto(req);
     const ini = req.body.inicial === '' || req.body.inicial == null ? 0 : Number(req.body.inicial);
     if (!Number.isFinite(ini) || ini < 0) throw new Fallo(400, 'El efectivo inicial no es válido.');
     try {
-      await pool.query('INSERT INTO turnos (usuario_id, usuario, inicial) VALUES ($1, $2, $3)', [req.u.id, req.u.nombre, Math.round(ini * 100)]);
+      await pool.query('INSERT INTO turnos (usuario_id, usuario, inicial, evento_id) VALUES ($1, $2, $3, $4)', [req.u.id, req.u.nombre, Math.round(ini * 100), evId(req)]);
     } catch (e) {
       if (e.code === '23505') throw new Fallo(409, 'Ya tienes un turno abierto.');
       throw e;
@@ -349,7 +787,7 @@ function crearApp(pool) {
     res.status(201).json({ ok: true });
   }));
 
-  app.post('/api/turno/cerrar', puede('turno'), h(async (req, res) => {
+  app.post('/api/turno/cerrar', puede('turno', false), h(async (req, res) => {
     const dec = Number(req.body.declarado);
     if (req.body.declarado === '' || !Number.isFinite(dec) || dec < 0) throw new Fallo(400, 'Ingresa el efectivo contado.');
     const r = await tx(async (c) => {
@@ -363,92 +801,278 @@ function crearApp(pool) {
     res.json(r);
   }));
 
+  // ---------- manillas: lectura con bloqueo ----------
+  async function manillaPara(c, E, cod) {
+    const { rows } = await c.query('SELECT * FROM manillas WHERE evento_id = $1 AND cod = $2 FOR UPDATE', [E, cod]);
+    if (!rows[0]) throw new Fallo(404, 'Esa manilla no está registrada en este evento.');
+    return rows[0];
+  }
+  const saldoInfo = (m) => ({ saldo: aUnidades(m.saldo), cortesia: aUnidades(m.cortesia) });
+
   // ---------- anulaciones ----------
   app.post('/api/movimientos/:id/anular', puede('anular'), h(async (req, res) => {
-    const id = Number(req.params.id);
+    abierto(req);
+    const id = Number(req.params.id), E = evId(req);
     const motivo = texto(req.body.motivo, 'El motivo de la anulación', 120);
     const r = await tx(async (c) => {
-      const { rows } = await c.query('SELECT * FROM movimientos WHERE id = $1 FOR UPDATE', [id]);
+      const { rows } = await c.query('SELECT * FROM movimientos WHERE id = $1 AND evento_id = $2 FOR UPDATE', [id, E]);
       const m = rows[0];
       if (!m) throw new Fallo(404, 'Movimiento no encontrado.');
       if (m.tipo !== 'Cobro') throw new Fallo(400, 'Solo se pueden anular cobros.');
       const ya = await c.query('SELECT 1 FROM movimientos WHERE anula = $1', [id]);
       if (ya.rowCount) throw new Fallo(409, 'Ese cobro ya fue anulado.');
-      const man = await manillaPara(c, m.cod);
+      const man = await manillaPara(c, E, m.cod);
       if (man.est === 'Disponible') throw new Fallo(409, `La manilla #${m.cod} ya fue devuelta y liberada; resuelve la devolución en caja.`);
-      // Si después del cobro el saldo se devolvió o se traspasó, la manilla puede ser de otra persona: no se le abona.
-      const despues = await c.query("SELECT tipo FROM movimientos WHERE cod = $1 AND id > $2 AND tipo IN ('Devolución','Traspaso') LIMIT 1", [m.cod, id]);
-      if (despues.rowCount) throw new Fallo(409, `Después de este cobro la manilla #${m.cod} tuvo una ${despues.rows[0].tipo.toLowerCase()}; no se puede anular desde aquí. Resuélvelo en caja.`);
-      const monto = -Number(m.monto);
-      const u = await c.query('UPDATE manillas SET saldo = saldo + $2 WHERE cod = $1 RETURNING saldo', [m.cod, monto]);
-      await c.query("INSERT INTO movimientos (tipo,cod,monto,punto,op,anula,motivo) VALUES ('Anulación',$1,$2,$3,$4,$5,$6)",
-        [m.cod, monto, m.punto, req.u.nombre, id, motivo]);
+      // Si después del cobro el saldo se devolvió, se traspasó o venció, la manilla puede ser de otra persona: no se le abona.
+      const despues = await c.query("SELECT tipo FROM movimientos WHERE evento_id = $1 AND cod = $2 AND id > $3 AND tipo IN ('Devolución','Traspaso','Vencimiento') LIMIT 1", [E, m.cod, id]);
+      if (despues.rowCount) throw new Fallo(409, `Después de este cobro la manilla #${m.cod} tuvo un movimiento de ${despues.rows[0].tipo.toLowerCase()}; no se puede anular desde aquí. Resuélvelo en caja con un ajuste.`);
+      const monto = -Number(m.monto), cort = -Number(m.cort || 0);
+      const u = await c.query('UPDATE manillas SET saldo = saldo + $3, cortesia = cortesia + $4 WHERE evento_id = $1 AND cod = $2 RETURNING saldo, cortesia', [E, m.cod, monto, cort]);
+      await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,cort,punto,op,anula,motivo) VALUES ($1,'Anulación',$2,$3,$4,$5,$6,$7,$8)",
+        [E, m.cod, monto, cort, m.punto, req.u.nombre, id, motivo]);
       // Lo vendido vuelve al stock (si el producto sigue existiendo y controla stock).
       for (const d of m.detalle || []) await c.query('UPDATE productos SET stock = stock + $2 WHERE id = $1 AND stock IS NOT NULL', [d.id, d.cant]);
-      await auditar(req.u.nombre, 'Anuló un cobro', `Cobro N.º ${id} de ${aUnidades(monto)} · manilla #${m.cod} · ${m.punto} · motivo: ${motivo}`, c);
-      return { cod: m.cod, devuelto: aUnidades(monto), saldo: aUnidades(u.rows[0].saldo) };
+      await aud(req, 'Anuló un cobro', `Cobro N.º ${id} de ${aUnidades(monto)} · manilla #${m.cod} · ${m.punto} · motivo: ${motivo}`, c);
+      return { cod: m.cod, devuelto: aUnidades(monto), ...saldoInfo(u.rows[0]) };
     });
     res.json(r);
   }));
 
-  // ---------- configuración ----------
+  // ---------- ajustes y créditos incluidos ----------
+  // Ajuste: corrige el saldo (positivo o negativo) con permiso y motivo. Queda como movimiento y en auditoría.
+  app.post('/api/manillas/:cod/ajuste', puede('ajustar'), h(async (req, res) => {
+    abierto(req);
+    const cod = normCod(req.params.cod), E = evId(req);
+    const n = Number(req.body.monto);
+    if (!Number.isFinite(n) || n === 0) throw new Fallo(400, 'Ingresa el monto del ajuste (positivo suma, negativo resta).');
+    const monto = Math.sign(n) * aCentavos(Math.abs(n));
+    const motivo = texto(req.body.motivo, 'El motivo del ajuste', 120);
+    const r = await tx(async (c) => {
+      const m = await manillaPara(c, E, cod);
+      if (m.est === 'Disponible') throw new Fallo(409, `La manilla #${cod} no está en uso.`);
+      const s = Number(m.saldo), cs = Number(m.cortesia);
+      if (s + monto < 0) throw new Fallo(409, `El ajuste deja el saldo en negativo. Saldo actual: ${aUnidades(s)}.`);
+      // Un ajuste negativo descuenta primero el saldo propio y luego el crédito incluido.
+      const cort = monto < 0 ? -Math.max(0, -monto - (s - cs)) : 0;
+      const u = await c.query('UPDATE manillas SET saldo = saldo + $3, cortesia = cortesia + $4 WHERE evento_id = $1 AND cod = $2 RETURNING saldo, cortesia', [E, cod, monto, cort]);
+      const ins = await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,cort,punto,op,motivo) VALUES ($1,'Ajuste',$2,$3,$4,'Caja',$5,$6) RETURNING id, t", [E, cod, monto, cort, req.u.nombre, motivo]);
+      await aud(req, 'Ajustó saldo', `Manilla #${cod} · ${monto > 0 ? '+' : ''}${aUnidades(monto)} · ${aUnidades(s)} → ${aUnidades(u.rows[0].saldo)} · motivo: ${motivo}`, c);
+      return { id: Number(ins.rows[0].id), t: new Date(ins.rows[0].t).getTime(), monto: aUnidades(monto), antes: aUnidades(s), ...saldoInfo(u.rows[0]) };
+    });
+    res.status(201).json({ cod, ...r });
+  }));
+
+  // Crédito incluido (cortesía o el que viene con la entrada): suma saldo que se gasta primero y no se devuelve en dinero.
+  async function darCredito(c, req, cod, monto, motivo) {
+    const E = evId(req);
+    const u = await c.query('UPDATE manillas SET saldo = saldo + $3, cortesia = cortesia + $3 WHERE evento_id = $1 AND cod = $2 RETURNING saldo, cortesia', [E, cod, monto]);
+    await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,cort,punto,op,motivo) VALUES ($1,'Crédito',$2,$3,$3,'Caja',$4,$5)", [E, cod, monto, req.u.nombre, motivo]);
+    return u.rows[0];
+  }
+  app.post('/api/manillas/:cod/credito', puede('ajustar'), h(async (req, res) => {
+    abierto(req);
+    const cod = normCod(req.params.cod), monto = aCentavos(req.body.monto);
+    const motivo = texto(req.body.motivo, 'El motivo del crédito', 120);
+    const r = await tx(async (c) => {
+      const m = await manillaPara(c, evId(req), cod);
+      if (m.est !== 'Activa') throw new Fallo(409, `La manilla #${cod} no está activa (${m.est.toLowerCase()}).`);
+      const s = await darCredito(c, req, cod, monto, motivo);
+      await aud(req, 'Dio crédito incluido', `Manilla #${cod} · ${aUnidades(monto)} · motivo: ${motivo}`, c);
+      return { monto: aUnidades(monto), antes: aUnidades(m.saldo), ...saldoInfo(s) };
+    });
+    res.status(201).json({ cod, ...r });
+  }));
+
+  // ---------- configuración del evento ----------
   const ETIQ = { puntos: 'punto de consumo', tipos: 'tipo de cliente', metodos: 'método de recarga' };
   for (const [ruta, tabla, campo] of [['puntos', 'puntos', 'El nombre del punto'], ['tipos', 'tipos', 'El tipo'], ['metodos', 'metodos', 'El método']]) {
     app.post(`/api/${ruta}`, puede('configurar'), h(async (req, res) => {
       const nombre = texto(req.body.nombre, campo, 40);
-      const r = await pool.query(`INSERT INTO ${tabla} (nombre) VALUES ($1) ON CONFLICT DO NOTHING`, [nombre]);
+      const r = await pool.query(`INSERT INTO ${tabla} (evento_id, nombre) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [evId(req), nombre]);
       if (!r.rowCount) throw new Fallo(409, 'Ya existe.');
-      await auditar(req.u.nombre, `Creó ${ETIQ[ruta]}`, nombre);
+      await aud(req, `Creó ${ETIQ[ruta]}`, nombre);
       res.status(201).json({ ok: true });
     }));
     app.put(`/api/${ruta}/:nombre`, puede('configurar'), h(async (req, res) => {
       const nuevo = texto(req.body.nombre, campo, 40);
-      const viejo = req.params.nombre;
+      const viejo = req.params.nombre, E = evId(req);
       if (nuevo === viejo) return res.json({ ok: true });
       try {
         await tx(async (c) => {
-          const r = await c.query(`UPDATE ${tabla} SET nombre = $2 WHERE nombre = $1`, [viejo, nuevo]);
+          const r = await c.query(`UPDATE ${tabla} SET nombre = $3 WHERE evento_id = $1 AND nombre = $2`, [E, viejo, nuevo]);
           if (!r.rowCount) throw new Fallo(404, 'No encontrado.');
           // Las manillas guardan el nombre del tipo: se actualizan para que conserven sus límites.
-          if (tabla === 'tipos') await c.query('UPDATE manillas SET tipo = $2 WHERE tipo = $1', [viejo, nuevo]);
+          if (tabla === 'tipos') await c.query('UPDATE manillas SET tipo = $3 WHERE evento_id = $1 AND tipo = $2', [E, viejo, nuevo]);
         });
       } catch (e) {
         if (e.code === '23505') throw new Fallo(409, 'Ya existe otro con ese nombre.');
         throw e;
       }
-      await auditar(req.u.nombre, `Renombró ${ETIQ[ruta]}`, `${viejo} → ${nuevo}`);
+      await aud(req, `Renombró ${ETIQ[ruta]}`, `${viejo} → ${nuevo}`);
       res.json({ ok: true });
     }));
     app.delete(`/api/${ruta}/:nombre`, puede('configurar'), h(async (req, res) => {
-      const r = await pool.query(`DELETE FROM ${tabla} WHERE nombre = $1`, [req.params.nombre]);
-      if (r.rowCount) await auditar(req.u.nombre, `Quitó ${ETIQ[ruta]}`, req.params.nombre);
+      const r = await pool.query(`DELETE FROM ${tabla} WHERE evento_id = $1 AND nombre = $2`, [evId(req), req.params.nombre]);
+      if (r.rowCount) await aud(req, `Quitó ${ETIQ[ruta]}`, req.params.nombre);
       res.json({ ok: true });
     }));
   }
 
-  // Reglas por tipo de cliente: tope de gasto diario y restricción de productos (p. ej. menores de edad).
+  // Datos del punto: tipo, ubicación y si está abierto (un punto cerrado no opera).
+  app.put('/api/puntos/:nombre/datos', puede('configurar'), h(async (req, res) => {
+    const b = req.body || {}, E = evId(req);
+    const p = (await pool.query('SELECT * FROM puntos WHERE evento_id = $1 AND nombre = $2', [E, req.params.nombre])).rows[0];
+    if (!p) throw new Fallo(404, 'Punto no encontrado.');
+    const tipo = b.tipo === undefined ? p.tipo : b.tipo;
+    if (!TIPOS_PUNTO.includes(tipo)) throw new Fallo(400, 'Tipo de punto no válido.');
+    const ubicacion = b.ubicacion === undefined ? p.ubicacion : opcional(b.ubicacion, 80);
+    const ab = typeof b.abierto === 'boolean' ? b.abierto : p.abierto;
+    await pool.query('UPDATE puntos SET tipo = $3, ubicacion = $4, abierto = $5 WHERE evento_id = $1 AND nombre = $2', [E, p.nombre, tipo, ubicacion, ab]);
+    const cambios = [tipo !== p.tipo && 'tipo: ' + tipo, ubicacion !== p.ubicacion && 'ubicación: ' + (ubicacion || '—'), ab !== p.abierto && (ab ? 'abierto' : 'cerrado')].filter(Boolean);
+    if (cambios.length) await aud(req, 'Cambió punto', `${p.nombre} · ${cambios.join(' · ')}`);
+    res.json({ ok: true });
+  }));
+  // Operadores del punto: si un operador tiene puntos asignados, solo opera en esos.
+  app.put('/api/puntos/:nombre/operadores', puede('configurar'), h(async (req, res) => {
+    const E = evId(req);
+    if (!Array.isArray(req.body.ids)) throw new Fallo(400, 'Indica los operadores del punto.');
+    const ids = [...new Set(req.body.ids.map(String))].slice(0, 500);
+    const n = await tx(async (c) => {
+      const p = await c.query('SELECT 1 FROM puntos WHERE evento_id = $1 AND nombre = $2', [E, req.params.nombre]);
+      if (!p.rowCount) throw new Fallo(404, 'Punto no encontrado.');
+      await c.query('DELETE FROM puntos_usuarios WHERE evento_id = $1 AND punto = $2', [E, req.params.nombre]);
+      // Solo operadores del evento; quedan asignados al evento si no lo estaban.
+      const val = (await c.query("SELECT id, nombre FROM usuarios WHERE id = ANY($1::text[]) AND rol <> 'admin'", [ids])).rows;
+      for (const u of val) {
+        await c.query('INSERT INTO puntos_usuarios (evento_id, punto, usuario_id) VALUES ($1, $2, $3)', [E, req.params.nombre, u.id]);
+        await c.query('INSERT INTO usuarios_eventos (usuario_id, evento_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [u.id, E]);
+      }
+      await aud(req, 'Asignó operadores a punto', `${req.params.nombre} · ${val.map((u) => u.nombre).join(', ') || 'ninguno'}`, c);
+      return val.length;
+    });
+    res.json({ ok: true, n });
+  }));
+  // El punto existe, está abierto, es del tipo pedido y el operador puede trabajar en él.
+  async function puntoPara(c, req, nombre, tipos, que) {
+    const p = (await c.query('SELECT * FROM puntos WHERE evento_id = $1 AND nombre = $2', [evId(req), nombre])).rows[0];
+    if (!p) throw new Fallo(400, `Ese punto de ${que} no existe.`);
+    if (!tipos.includes(p.tipo)) throw new Fallo(409, `«${p.nombre}» no es un punto de ${que}.`);
+    if (!p.abierto) throw new Fallo(409, `El punto «${p.nombre}» está cerrado.`);
+    if (req.u.rol !== 'admin') {
+      const mios = (await c.query('SELECT punto FROM puntos_usuarios WHERE evento_id = $1 AND usuario_id = $2', [evId(req), req.u.id])).rows.map((x) => x.punto);
+      if (mios.length && !mios.includes(p.nombre)) throw new Fallo(403, `No estás asignado al punto «${p.nombre}».`);
+    }
+    return p;
+  }
+
+  // Reglas por tipo de cliente: tope de gasto diario, restricción de productos (p. ej. menores de edad)
+  // y crédito incluido que recibe al activar la manilla.
   app.put('/api/tipos/:nombre/reglas', puede('configurar'), h(async (req, res) => {
-    const tope = req.body.tope === '' || req.body.tope == null || Number(req.body.tope) === 0 ? 0 : aCentavos(req.body.tope);
+    const tope = aCentavosOpc(req.body.tope);
     const restringido = !!req.body.restringido;
-    const r = await pool.query('UPDATE tipos SET tope_diario = $2, restringido = $3 WHERE nombre = $1', [req.params.nombre, tope, restringido]);
+    const credito = req.body.credito === undefined ? null : aCentavosOpc(req.body.credito);
+    const r = await pool.query('UPDATE tipos SET tope_diario = $3, restringido = $4, credito = COALESCE($5, credito) WHERE evento_id = $1 AND nombre = $2 RETURNING credito',
+      [evId(req), req.params.nombre, tope, restringido, credito]);
     if (!r.rowCount) throw new Fallo(404, 'Tipo de cliente no encontrado.');
-    await auditar(req.u.nombre, 'Cambió reglas de tipo de cliente', `${req.params.nombre} · tope diario: ${tope ? aUnidades(tope) : 'sin límite'} · ${restringido ? 'con' : 'sin'} restricción de productos`);
+    await aud(req, 'Cambió reglas de tipo de cliente', `${req.params.nombre} · tope diario: ${tope ? aUnidades(tope) : 'sin límite'} · ${restringido ? 'con' : 'sin'} restricción de productos · crédito incluido: ${aUnidades(r.rows[0].credito)}`);
     res.json({ ok: true });
   }));
 
-  app.post('/api/usuarios', puede('configurar'), h(async (req, res) => {
+  // ---------- usuarios (generales, no por evento) ----------
+  app.post('/api/usuarios', puede('configurar', false), h(async (req, res) => {
     const nombre = texto(req.body.nombre, 'El nombre', 40);
     const rol = req.body.rol;
     if (!ROLES.includes(rol)) throw new Fallo(400, 'Perfil no válido.');
     const err = A.validarClave(rol, req.body.clave);
     if (err) throw new Fallo(400, err);
     const id = 'u' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-    await pool.query('INSERT INTO usuarios (id, nombre, rol, clave_hash) VALUES ($1, $2, $3, $4)', [id, nombre, rol, A.hashClave(String(req.body.clave))]);
-    await auditar(req.u.nombre, 'Creó usuario', `${nombre} · ${rol}`);
+    await tx(async (c) => {
+      await c.query('INSERT INTO usuarios (id, nombre, rol, clave_hash, doc, tel, equipo) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        [id, nombre, rol, A.hashClave(String(req.body.clave)), opcional(req.body.doc, 30), opcional(req.body.tel, 30), opcional(req.body.equipo, 60)]);
+      // Queda asignado a los eventos indicados; si no se indican, al evento en el que se está trabajando.
+      const evs = Array.isArray(req.body.eventos) ? req.body.eventos.map(Number).filter(Boolean) : [];
+      const cur = await eventoOpcional(req);
+      if (!evs.length && cur) evs.push(Number(cur.id));
+      if (rol === 'admin') await c.query('INSERT INTO usuarios_eventos (usuario_id, evento_id) SELECT $1, id FROM eventos', [id]);
+      else if (evs.length) await c.query('INSERT INTO usuarios_eventos (usuario_id, evento_id) SELECT $1, id FROM eventos WHERE id = ANY($2::bigint[]) ON CONFLICT DO NOTHING', [id, evs]);
+      await auditar(req.u.nombre, 'Creó usuario', `${nombre} · ${rol}`, c);
+    });
     res.status(201).json({ id });
   }));
+  // ---------- carga masiva de operadores (Excel) ----------
+  // Columnas (en cualquier orden, por el título): Nombre*, Perfil*, PIN o contraseña, Documento, Teléfono, Equipo, Punto.
+  const sinTilde = (x) => String(x).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+  const COLS = { nombre: ['nombre', 'operador', 'nombre completo'], rol: ['perfil', 'rol', 'cargo'], clave: ['pin', 'clave', 'contrasena', 'pin o contrasena'],
+    doc: ['documento', 'doc', 'carnet', 'ci'], tel: ['telefono', 'tel', 'celular', 'whatsapp'], equipo: ['equipo', 'dispositivo', 'telefono asignado', 'pos'], punto: ['punto', 'punto de venta', 'puesto'] };
+  const ALIAS_ROL = { supervisor: 'supervisor', caja: 'caja', cajero: 'caja', 'caja / recepcion': 'caja', recepcion: 'caja', punto: 'punto', 'punto de consumo': 'punto',
+    barra: 'punto', barman: 'punto', mesero: 'punto', vendedor: 'punto', contador: 'contador', auditor: 'contador' };
+  const claveAzar = (rol) => A.ROLES_PIN.includes(rol) ? String(crypto.randomInt(0, 1e6)).padStart(6, '0') : crypto.randomBytes(9).toString('base64url');
+  app.get('/api/usuarios/plantilla', puede('configurar', false), h(async (_req, res) => {
+    const buf = XLSX.escribir([
+      { nombre: 'Operadores', filas: [['Nombre', 'Perfil', 'PIN o contraseña', 'Documento', 'Teléfono', 'Equipo', 'Punto'],
+        ['Pepito Condori', 'Punto de consumo', '', '1234567 LP', '70000000', 'POS-01', 'Barra 1'],
+        ['Ana Rojas', 'Caja', '4821', '', '', 'POS-02', '']] },
+      { nombre: 'Ayuda', filas: [['Columna', 'Qué poner'], ['Nombre', 'Obligatorio. No puede repetirse.'],
+        ['Perfil', 'Obligatorio: Supervisor, Caja, Punto de consumo (o Barra / Mesero / Vendedor) o Contador.'],
+        ['PIN o contraseña', 'Opcional. Caja y Punto: PIN de 4 a 6 números. Supervisor y Contador: 8 caracteres o más. Si se deja vacío, el sistema genera uno.'],
+        ['Documento / Teléfono', 'Opcionales.'], ['Equipo', 'Opcional: el teléfono o POS que usa (ej. POS-01).'],
+        ['Punto', 'Opcional: nombre exacto de un punto del evento. El operador queda asignado a ese punto.']] },
+    ]);
+    res.set('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.set('Content-Disposition', 'attachment; filename="plantilla-operadores.xlsx"');
+    res.send(buf);
+  }));
+  app.post('/api/usuarios/importar', puede('configurar'), h(async (req, res) => {
+    const E = evId(req);
+    let filas;
+    try { filas = XLSX.leer(Buffer.from(String(req.body.archivo || ''), 'base64')); } catch (e) { throw new Fallo(400, 'No se pudo leer el Excel: ' + e.message); }
+    const ini = filas.findIndex((f) => f.some((v) => COLS.nombre.includes(sinTilde(v))));
+    if (ini < 0) throw new Fallo(400, 'No encuentro la columna «Nombre». Usa la plantilla.');
+    const tit = filas[ini].map(sinTilde), col = {};
+    for (const [k, alias] of Object.entries(COLS)) { const i = tit.findIndex((t) => alias.includes(t)); if (i >= 0) col[k] = i; }
+    if (col.rol === undefined) throw new Fallo(400, 'No encuentro la columna «Perfil».');
+    const datos = filas.slice(ini + 1).filter((f) => f.some((v) => v)).slice(0, 2000);
+    if (!datos.length) throw new Fallo(400, 'El Excel no tiene operadores.');
+    const existentes = new Set((await pool.query('SELECT lower(nombre) AS n FROM usuarios')).rows.map((x) => x.n));
+    const puntos = new Map((await pool.query('SELECT nombre FROM puntos WHERE evento_id = $1', [E])).rows.map((p) => [sinTilde(p.nombre), p.nombre]));
+    const vistos = new Set();
+    const L = datos.map((f, i) => {
+      const v = (k) => (col[k] === undefined ? '' : String(f[col[k]] ?? '').trim());
+      const errores = [], nombre = v('nombre').slice(0, 40), rol = ALIAS_ROL[sinTilde(v('rol'))];
+      if (!nombre) errores.push('Falta el nombre');
+      else if (existentes.has(nombre.toLowerCase())) errores.push('Ya existe un usuario con ese nombre');
+      else if (vistos.has(nombre.toLowerCase())) errores.push('Nombre repetido en el archivo');
+      vistos.add(nombre.toLowerCase());
+      if (!rol) errores.push(v('rol') ? `Perfil «${v('rol')}» no válido` : 'Falta el perfil');
+      let clave = v('clave'), generada = false;
+      if (clave && rol) { const e = A.validarClave(rol, clave); if (e) errores.push(e); }
+      if (!clave && rol) { clave = claveAzar(rol); generada = true; }
+      let punto = '';
+      if (v('punto')) { punto = puntos.get(sinTilde(v('punto'))) || ''; if (!punto) errores.push(`El punto «${v('punto')}» no existe en este evento`); }
+      return { fila: ini + i + 2, nombre, rol: rol || v('rol'), clave, generada, doc: v('doc').slice(0, 30), tel: v('tel').slice(0, 30), equipo: v('equipo').slice(0, 60), punto, errores };
+    });
+    const conError = L.filter((x) => x.errores.length).length;
+    // Vista previa: nunca devuelve las claves escritas en el archivo.
+    const vista = L.map(({ clave, ...x }) => x);
+    if (!req.body.confirmar || conError) return res.json({ filas: vista, conError, creados: 0 });
+    // Todo o nada.
+    const cred = await tx(async (c) => {
+      const out = [];
+      for (const x of L) {
+        const id = 'u' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex');
+        await c.query('INSERT INTO usuarios (id, nombre, rol, clave_hash, doc, tel, equipo) VALUES ($1,$2,$3,$4,$5,$6,$7)', [id, x.nombre, x.rol, A.hashClave(x.clave), x.doc, x.tel, x.equipo]);
+        await c.query('INSERT INTO usuarios_eventos (usuario_id, evento_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [id, E]);
+        if (x.punto) await c.query('INSERT INTO puntos_usuarios (evento_id, punto, usuario_id) VALUES ($1, $2, $3)', [E, x.punto, id]);
+        out.push({ nombre: x.nombre, rol: x.rol, punto: x.punto, equipo: x.equipo, clave: x.generada ? x.clave : null });
+      }
+      await aud(req, 'Importó operadores', `${L.length} operadores desde Excel`, c);
+      return out;
+    });
+    res.status(201).json({ filas: vista, conError: 0, creados: cred.length, credenciales: cred });
+  }));
+
   // Editar nombre o perfil de un usuario. Si pasa de PIN a contraseña (o al revés), debe recibir una clave nueva.
-  app.put('/api/usuarios/:id', puede('configurar'), h(async (req, res) => {
+  app.put('/api/usuarios/:id', puede('configurar', false), h(async (req, res) => {
     const { rows } = await pool.query('SELECT * FROM usuarios WHERE id = $1', [req.params.id]);
     const u = rows[0];
     if (!u) throw new Fallo(404, 'Usuario no encontrado.');
@@ -457,13 +1081,24 @@ function crearApp(pool) {
     if (!ROLES.includes(rol)) throw new Fallo(400, 'Perfil no válido.');
     if (u.id === 'u1' && rol !== 'admin') throw new Fallo(400, 'El administrador principal no puede cambiar de perfil.');
     const cambiaTipo = A.ROLES_PIN.includes(u.rol) !== A.ROLES_PIN.includes(rol);
-    await pool.query(`UPDATE usuarios SET nombre = $2, rol = $3${cambiaTipo ? ', clave_hash = NULL' : ''} WHERE id = $1`, [u.id, nombre, rol]);
+    const extra = { doc: req.body.doc === undefined ? u.doc : opcional(req.body.doc, 30), tel: req.body.tel === undefined ? u.tel : opcional(req.body.tel, 30), equipo: req.body.equipo === undefined ? u.equipo : opcional(req.body.equipo, 60) };
+    await pool.query(`UPDATE usuarios SET nombre = $2, rol = $3, doc = $4, tel = $5, equipo = $6${cambiaTipo ? ', clave_hash = NULL' : ''} WHERE id = $1`, [u.id, nombre, rol, extra.doc, extra.tel, extra.equipo]);
     if (rol !== u.rol) await pool.query('DELETE FROM sesiones WHERE usuario_id = $1', [u.id]);
+    if (rol === 'admin') await pool.query('INSERT INTO usuarios_eventos (usuario_id, evento_id) SELECT $1, id FROM eventos ON CONFLICT DO NOTHING', [u.id]);
+    // Eventos asignados (opcional): reemplaza la lista.
+    if (Array.isArray(req.body.eventos) && rol !== 'admin') {
+      const evs = req.body.eventos.map(Number).filter(Boolean);
+      await tx(async (c) => {
+        await c.query('DELETE FROM usuarios_eventos WHERE usuario_id = $1', [u.id]);
+        await c.query('INSERT INTO usuarios_eventos (usuario_id, evento_id) SELECT $1, id FROM eventos WHERE id = ANY($2::bigint[])', [u.id, evs]);
+        await c.query('UPDATE sesiones SET evento_id = NULL WHERE usuario_id = $1 AND NOT (evento_id = ANY($2::bigint[]))', [u.id, evs]);
+      });
+    }
     await auditar(req.u.nombre, 'Editó usuario', `${u.nombre} · ${u.rol} → ${nombre} · ${rol}${cambiaTipo ? ' (debe recibir clave nueva)' : ''}`);
     res.json({ ok: true, requiereClave: cambiaTipo });
   }));
   // Asignar o cambiar la contraseña / PIN de un usuario (también desbloquea).
-  app.put('/api/usuarios/:id/clave', puede('configurar'), h(async (req, res) => {
+  app.put('/api/usuarios/:id/clave', puede('configurar', false), h(async (req, res) => {
     const { rows } = await pool.query('SELECT rol, nombre FROM usuarios WHERE id = $1', [req.params.id]);
     if (!rows[0]) throw new Fallo(404, 'Usuario no encontrado.');
     const err = A.validarClave(rows[0].rol, req.body.clave);
@@ -474,19 +1109,37 @@ function crearApp(pool) {
     await auditar(req.u.nombre, 'Cambió clave de usuario', rows[0].nombre);
     res.json({ ok: true });
   }));
-  app.delete('/api/usuarios/:id', puede('configurar'), h(async (req, res) => {
+  app.delete('/api/usuarios/:id', puede('configurar', false), h(async (req, res) => {
     if (req.params.id === 'u1') throw new Fallo(400, 'El administrador principal no se puede quitar.');
     const r = await pool.query('DELETE FROM usuarios WHERE id = $1 RETURNING nombre, rol', [req.params.id]);
     if (r.rows[0]) await auditar(req.u.nombre, 'Quitó usuario', `${r.rows[0].nombre} · ${r.rows[0].rol}`);
     res.json({ ok: true });
   }));
 
-  app.put('/api/config', puede('configurar'), h(async (req, res) => {
+  // Marca (general) y, del evento en uso: moneda, monto máximo por cobro y políticas de cierre.
+  app.put('/api/config', puede('configurar', false), h(async (req, res) => {
     const b = req.body || {};
-    if (b.moneda !== undefined) {
-      const m = texto(b.moneda, 'La moneda', 5);
-      await pool.query('UPDATE config SET moneda = $1 WHERE id = 1', [m]);
-      await auditar(req.u.nombre, 'Cambió la moneda', m);
+    const delEvento = b.moneda !== undefined || b.limCobro !== undefined || b.pol;
+    if (delEvento) {
+      const ev = await eventoRequerido(req);
+      if (b.moneda !== undefined) {
+        const m = texto(b.moneda, 'La moneda', 5);
+        await pool.query('UPDATE eventos SET moneda = $2 WHERE id = $1', [ev.id, m]);
+        await aud(req, 'Cambió la moneda', m);
+      }
+      if (b.limCobro !== undefined) {
+        const v = aCentavosOpc(b.limCobro);
+        await pool.query('UPDATE eventos SET lim_cobro = $2 WHERE id = $1', [ev.id, v]);
+        await aud(req, 'Cambió el monto máximo por cobro', v ? String(aUnidades(v)) : 'sin límite');
+      }
+      if (b.pol) {
+        for (const k of ['devolver', 'mantener', 'cerrar']) {
+          if (typeof b.pol[k] === 'boolean') {
+            await pool.query(`UPDATE eventos SET pol_${k} = $2 WHERE id = $1`, [ev.id, b.pol[k]]);
+            await aud(req, 'Cambió la política de cierre', `${k}: ${b.pol[k] ? 'permitido' : 'no permitido'}`);
+          }
+        }
+      }
     }
     if (b.marca) {
       const m = b.marca;
@@ -503,36 +1156,31 @@ function crearApp(pool) {
       }
       await auditar(req.u.nombre, 'Cambió la marca', Object.keys(m).filter((k) => k !== 'logo').map((k) => `${k}: ${m[k]}`).concat(m.logo !== undefined ? ['logo'] : []).join(' · '));
     }
-    if (b.limCobro !== undefined) {
-      const v = b.limCobro === '' || Number(b.limCobro) === 0 ? 0 : aCentavos(b.limCobro);
-      await pool.query('UPDATE config SET lim_cobro = $1 WHERE id = 1', [v]);
-      await auditar(req.u.nombre, 'Cambió el monto máximo por cobro', v ? String(aUnidades(v)) : 'sin límite');
-    }
-    if (b.pol) {
-      for (const k of ['devolver', 'mantener', 'cerrar']) {
-        if (typeof b.pol[k] === 'boolean') {
-          await pool.query(`UPDATE config SET pol_${k} = $1 WHERE id = 1`, [b.pol[k]]);
-          await auditar(req.u.nombre, 'Cambió la política de cierre', `${k}: ${b.pol[k] ? 'permitido' : 'no permitido'}`);
-        }
-      }
-    }
     res.json({ ok: true });
   }));
 
-  app.post('/api/reset', puede('configurar'), h(async (req, res) => {
+  // Borra todos los datos de todos los eventos y deja un evento vacío.
+  app.post('/api/reset', puede('configurar', false), h(async (req, res) => {
     await tx(async (c) => {
-      await c.query('TRUNCATE movimientos, eventos, manillas, productos, puntos, tipos, metodos, turnos RESTART IDENTITY');
+      await c.query('TRUNCATE movimientos, manillas, puntos_usuarios, productos, puntos, tipos, metodos, turnos, usuarios_eventos RESTART IDENTITY');
       await c.query("DELETE FROM usuarios WHERE id NOT IN ('u1','u2','u3','u4','u5')");
+      await c.query('UPDATE sesiones SET evento_id = NULL');
+      await c.query('DELETE FROM eventos');
+      await c.query('ALTER SEQUENCE eventos_id_seq RESTART');
       await c.query(`UPDATE config SET moneda='Bs', pol_devolver=TRUE, pol_mantener=TRUE, pol_cerrar=TRUE, lim_cobro=0,
         marca_nombre=DEFAULT, marca_lema=DEFAULT, marca_color=DEFAULT, marca_logo=NULL WHERE id = 1`);
-      await auditar(req.u.nombre, 'Borró todos los datos', 'Manillas, movimientos, puntos, productos, tipos, métodos, turnos y marca', c);
+      const ev = (await c.query(`INSERT INTO eventos (nombre, abrio, secreto) VALUES ('Evento inicial', $1,
+        md5(random()::text || clock_timestamp()::text) || md5(clock_timestamp()::text || random()::text)) RETURNING id`, [req.u.nombre])).rows[0].id;
+      await c.query('INSERT INTO usuarios_eventos (usuario_id, evento_id) SELECT id, $1 FROM usuarios', [ev]);
+      await c.query('UPDATE sesiones SET evento_id = $1', [ev]);
+      await auditar(req.u.nombre, 'Borró todos los datos', 'Eventos, manillas, movimientos, puntos, productos, tipos, métodos, turnos y marca', c);
     });
     res.json({ ok: true });
   }));
 
-  // Registro de auditoría (más reciente primero).
-  app.get('/api/auditoria', puede('reportes'), h(async (_req, res) => {
-    const { rows } = await pool.query('SELECT id, t, usuario, accion, detalle FROM auditoria ORDER BY id DESC LIMIT 500');
+  // Registro de auditoría (más reciente primero): lo del evento en uso y lo general.
+  app.get('/api/auditoria', puede('reportes'), h(async (req, res) => {
+    const { rows } = await pool.query('SELECT id, t, usuario, accion, detalle FROM auditoria WHERE evento_id = $1 OR evento_id IS NULL ORDER BY id DESC LIMIT 500', [evId(req)]);
     res.json(rows.map((a) => ({ ...a, id: Number(a.id), t: new Date(a.t).getTime() })));
   }));
 
@@ -540,13 +1188,14 @@ function crearApp(pool) {
   app.get('/api/manillas/:cod', h(async (req, res) => {
     const u = await usuario(req);
     if (![...PERMISOS.manillas, ...PERMISOS.reportes].includes(u.rol)) throw new Fallo(403, 'Tu perfil no tiene permiso para esta acción.');
+    const ev = await eventoRequerido(req), E = Number(ev.id);
     const cod = normCod(req.params.cod);
-    const m = await pool.query('SELECT cod, est, cli, tipo, saldo FROM manillas WHERE cod = $1', [cod]);
-    if (!m.rows[0]) throw new Fallo(404, 'Esa manilla no está registrada.');
-    const mv = await pool.query('SELECT id, t, tipo, monto, punto, op, met, motivo, anula, detalle FROM movimientos WHERE cod = $1 ORDER BY id DESC LIMIT 500', [cod]);
+    const m = await pool.query('SELECT cod, est, cli, doc, tel, tipo, saldo, cortesia, chip, entrada FROM manillas WHERE evento_id = $1 AND cod = $2', [E, cod]);
+    if (!m.rows[0]) throw new Fallo(404, 'Esa manilla no está registrada en este evento.');
+    const mv = await pool.query('SELECT id, t, tipo, monto, cort, punto, op, met, motivo, anula, detalle FROM movimientos WHERE evento_id = $1 AND cod = $2 ORDER BY id DESC LIMIT 500', [E, cod]);
     res.json({
-      ...m.rows[0], saldo: aUnidades(m.rows[0].saldo), clave: await claveDe(cod),
-      movs: mv.rows.map((x) => ({ ...x, id: Number(x.id), anula: x.anula ? Number(x.anula) : null, t: new Date(x.t).getTime(), monto: aUnidades(x.monto) })),
+      ...m.rows[0], ...saldoInfo(m.rows[0]), clave: claveDe(ev, cod), moneda: ev.moneda,
+      movs: mv.rows.map(fmtMov),
     });
   }));
 
@@ -555,30 +1204,100 @@ function crearApp(pool) {
     const d = Math.floor(Number(req.body.desde)), n = Math.floor(Number(req.body.cantidad));
     if (!(d >= 1) || !(n >= 1) || n > 5000) throw new Fallo(400, 'Indica un código inicial y una cantidad entre 1 y 5.000.');
     const cods = Array.from({ length: n }, (_, i) => pad(d + i));
-    const r = await pool.query('INSERT INTO manillas (cod) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING', [cods]);
+    const r = await pool.query('INSERT INTO manillas (evento_id, cod) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING', [evId(req), cods]);
     res.status(201).json({ creadas: r.rowCount, desde: cods[0], hasta: cods[cods.length - 1] });
   }));
 
-  async function manillaPara(c, cod) {
-    const { rows } = await c.query('SELECT * FROM manillas WHERE cod = $1 FOR UPDATE', [cod]);
-    if (!rows[0]) throw new Fallo(404, 'Esa manilla no está registrada.');
-    return rows[0];
-  }
+  // Datos del titular: nombre, documento y teléfono (todos opcionales).
+  const titular = (b) => ({ cli: opcional(b.cli, 80), doc: opcional(b.doc, 30), tel: opcional(b.tel, 30) });
 
+  // Activar: entrega la manilla a una persona. Si su tipo de cliente tiene crédito incluido, se acredita.
+  // Entrega una manilla disponible a una persona. Si su tipo de cliente tiene crédito incluido, se acredita.
+  async function activarManilla(c, req, cod, t, tipo, entrada = null) {
+    const E = evId(req);
+    const m = await manillaPara(c, E, cod);
+    if (m.est !== 'Disponible') throw new Fallo(409, `La manilla #${cod} está ${m.est.toLowerCase()}.`);
+    let credito = 0;
+    if (tipo) {
+      const tp = (await c.query('SELECT credito FROM tipos WHERE evento_id = $1 AND nombre = $2', [E, tipo])).rows[0];
+      if (!tp) throw new Fallo(400, 'Ese tipo de cliente no existe en este evento.');
+      credito = Number(tp.credito);
+    }
+    if (entrada) {
+      const ya = (await c.query('SELECT cod FROM manillas WHERE evento_id = $1 AND entrada = $2', [E, entrada])).rows[0];
+      if (ya) throw new Fallo(409, `Esa entrada ya se canjeó por la manilla #${ya.cod}.`);
+    }
+    await c.query("UPDATE manillas SET est='Activa', cli=$3, doc=$4, tel=$5, tipo=$6, entrada=$7 WHERE evento_id = $1 AND cod = $2", [E, cod, t.cli, t.doc, t.tel, tipo, entrada]);
+    const s = credito > 0 ? await darCredito(c, req, cod, credito, `Crédito incluido (${tipo})`) : { saldo: 0, cortesia: 0 };
+    await aud(req, entrada ? 'Canjeó entrada iPass' : 'Activó manilla', `#${cod}${t.cli ? ' · ' + t.cli : ''}${tipo ? ' · ' + tipo : ''}${entrada ? ' · entrada ' + entrada : ''}${credito ? ' · crédito incluido ' + aUnidades(credito) : ''}`, c);
+    return saldoInfo(s);
+  }
   app.post('/api/manillas/:cod/activar', puede('manillas'), h(async (req, res) => {
+    abierto(req);
     const cod = normCod(req.params.cod);
-    const cli = String(req.body.cli ?? '').trim().slice(0, 80);
-    const tipo = String(req.body.tipo ?? '').trim().slice(0, 40);
-    await tx(async (c) => {
-      const m = await manillaPara(c, cod);
-      if (m.est !== 'Disponible') throw new Fallo(409, `La manilla #${cod} está ${m.est.toLowerCase()}.`);
-      await c.query("UPDATE manillas SET est='Activa', cli=$2, tipo=$3 WHERE cod=$1", [cod, cli, tipo]);
+    const r = await tx((c) => activarManilla(c, req, cod, titular(req.body), opcional(req.body.tipo, 40)));
+    res.json({ cod, ...r });
+  }));
+
+  // Canje: la entrada de iPass (QR) se cambia por una manilla. iPass confirma la entrada y da el titular.
+  app.post('/api/manillas/:cod/canjear', puede('manillas'), h(async (req, res) => {
+    abierto(req);
+    const cod = normCod(req.params.cod), E = evId(req);
+    if (!req.ev.ipass_id) throw new Fallo(409, 'Este evento no está enlazado con iPass: activa la manilla sin entrada.');
+    const leido = String(req.body.entrada ?? '').trim();
+    if (!leido || leido.length > 300) throw new Fallo(400, 'Lee o escribe el código de la entrada.');
+    const r = await pedirIpass(`/api/integracion/cashless/entradas/${encodeURIComponent(leido)}?evento=${encodeURIComponent(req.ev.ipass_id)}`);
+    const b = r.body || {};
+    if (r.status === 404 || (r.status === 200 && b.valida === false)) throw new Fallo(409, `Entrada no válida: ${String(b.motivo || 'no existe en iPass').slice(0, 80)}.`);
+    if (r.status !== 200 || b.valida !== true || !b.codigo) throw new Fallo(502, 'iPass respondió algo inesperado. Intenta de nuevo.');
+    const entrada = String(b.codigo).slice(0, 60);
+    const t = { cli: opcional(b.titular?.nombre, 80), doc: opcional(b.titular?.doc, 30), tel: '' };
+    const out = await tx(async (c) => {
+      let tipo = opcional(req.body.tipo, 40) || null;
+      if (!tipo && b.tipoEntrada) {
+        const tp = await c.query('SELECT nombre FROM tipos WHERE evento_id = $1 AND lower(nombre) = lower($2)', [E, String(b.tipoEntrada)]);
+        tipo = tp.rows[0]?.nombre || null;
+      }
+      return { tipo, ...(await activarManilla(c, req, cod, t, tipo, entrada)) };
     });
-    res.json({ cod });
+    res.json({ cod, ...t, entrada, tipoEntrada: b.tipoEntrada || null, ...out });
+  }));
+
+  // Corregir los datos del titular (misma persona).
+  app.put('/api/manillas/:cod/titular', puede('manillas'), h(async (req, res) => {
+    const cod = normCod(req.params.cod), E = evId(req), t = titular(req.body);
+    await tx(async (c) => {
+      const m = await manillaPara(c, E, cod);
+      if (m.est === 'Disponible') throw new Fallo(409, `La manilla #${cod} no está en uso.`);
+      await c.query('UPDATE manillas SET cli=$3, doc=$4, tel=$5 WHERE evento_id = $1 AND cod = $2', [E, cod, t.cli, t.doc, t.tel]);
+      await aud(req, 'Editó titular', `#${cod} · ${m.cli || '—'} → ${t.cli || '—'}`, c);
+    });
+    res.json({ cod, ...t });
+  }));
+
+  // Reasignar: la manilla pasa a otra persona (con su saldo). Queda registrado quién era el titular anterior.
+  app.post('/api/manillas/:cod/reasignar', puede('manillas'), h(async (req, res) => {
+    abierto(req);
+    const cod = normCod(req.params.cod), E = evId(req), t = titular(req.body);
+    if (!t.cli) throw new Fallo(400, 'Falta el nombre de la nueva persona.');
+    const motivo = texto(req.body.motivo, 'El motivo de la reasignación', 120);
+    const tipo = opcional(req.body.tipo, 40) || null;
+    const r = await tx(async (c) => {
+      const m = await manillaPara(c, E, cod);
+      if (m.est !== 'Activa') throw new Fallo(409, `Solo se reasigna una manilla activa (está ${m.est.toLowerCase()}).`);
+      if (tipo) {
+        const ok = await c.query('SELECT 1 FROM tipos WHERE evento_id = $1 AND nombre = $2', [E, tipo]);
+        if (!ok.rowCount) throw new Fallo(400, 'Ese tipo de cliente no existe en este evento.');
+      }
+      await c.query('UPDATE manillas SET cli=$3, doc=$4, tel=$5, tipo=COALESCE($6, tipo) WHERE evento_id = $1 AND cod = $2', [E, cod, t.cli, t.doc, t.tel, tipo]);
+      await aud(req, 'Reasignó manilla', `#${cod} · de ${m.cli || 'sin nombre'}${m.doc ? ' (' + m.doc + ')' : ''} a ${t.cli}${t.doc ? ' (' + t.doc + ')' : ''} · saldo ${aUnidades(m.saldo)} · motivo: ${motivo}`, c);
+      return { anterior: m.cli, saldo: aUnidades(m.saldo) };
+    });
+    res.json({ cod, ...t, ...r });
   }));
 
   // ---------- chip NFC ----------
-  // La app de cobro lee el número de serie del chip y lo traduce al código de la manilla.
+  // La app lee el número de serie del chip y lo traduce al código de la manilla del evento.
   const normChip = (v) => {
     const s = String(v ?? '').toUpperCase().replace(/[^0-9A-F]/g, '');
     if (s.length < 8 || s.length > 20) throw new Fallo(400, 'Número de chip no válido.');
@@ -587,93 +1306,118 @@ function crearApp(pool) {
   app.get('/api/chip/:uid', h(async (req, res) => {
     const u = await usuario(req);
     if (![...PERMISOS.cobrar, ...PERMISOS.recargar, ...PERMISOS.manillas].includes(u.rol)) throw new Fallo(403, 'Tu perfil no tiene permiso para esta acción.');
-    const { rows } = await pool.query('SELECT cod, est, saldo FROM manillas WHERE chip = $1', [normChip(req.params.uid)]);
-    if (!rows[0]) throw new Fallo(404, 'Este chip no está vinculado a ninguna manilla. Vincúlalo en caja.');
-    res.json({ cod: rows[0].cod, est: rows[0].est, saldo: aUnidades(rows[0].saldo) });
+    const ev = await eventoRequerido(req);
+    const { rows } = await pool.query('SELECT cod, est, cli, tipo, saldo, cortesia FROM manillas WHERE evento_id = $1 AND chip = $2', [ev.id, normChip(req.params.uid)]);
+    if (!rows[0]) throw new Fallo(404, 'Este chip no está vinculado a ninguna manilla de este evento. Vincúlalo en caja.');
+    const m = rows[0];
+    // El perfil Punto de consumo no ve el nombre del cliente.
+    res.json({ cod: m.cod, est: m.est, tipo: m.tipo, cli: u.rol === 'punto' ? undefined : m.cli, ...saldoInfo(m), moneda: ev.moneda });
   }));
   app.post('/api/manillas/:cod/chip', puede('manillas'), h(async (req, res) => {
-    const cod = normCod(req.params.cod), chip = normChip(req.body.uid);
+    const cod = normCod(req.params.cod), chip = normChip(req.body.uid), E = evId(req);
     await tx(async (c) => {
-      const m = await manillaPara(c, cod);
-      const otra = await c.query('SELECT cod FROM manillas WHERE chip = $1 AND cod <> $2', [chip, cod]);
+      const m = await manillaPara(c, E, cod);
+      const otra = await c.query('SELECT cod FROM manillas WHERE evento_id = $1 AND chip = $2 AND cod <> $3', [E, chip, cod]);
       if (otra.rowCount) throw new Fallo(409, `Ese chip ya está vinculado a la manilla #${otra.rows[0].cod}.`);
       if (m.chip && m.chip !== chip && !req.body.reemplazar) throw new Fallo(409, `La manilla #${cod} ya tiene otro chip vinculado.`);
-      await c.query('UPDATE manillas SET chip = $2 WHERE cod = $1', [cod, chip]);
-      await auditar(req.u.nombre, 'Vinculó un chip', `Manilla #${cod} · chip ${chip}`, c);
+      await c.query('UPDATE manillas SET chip = $3 WHERE evento_id = $1 AND cod = $2', [E, cod, chip]);
+      await aud(req, 'Vinculó un chip', `Manilla #${cod} · chip ${chip}`, c);
     });
     res.json({ cod, chip });
   }));
 
   app.post('/api/manillas/:cod/bloquear', puede('manillas'), h(async (req, res) => {
-    const cod = normCod(req.params.cod);
+    const cod = normCod(req.params.cod), E = evId(req);
     await tx(async (c) => {
-      const m = await manillaPara(c, cod);
+      const m = await manillaPara(c, E, cod);
       if (m.est !== 'Activa') throw new Fallo(409, `Solo se puede bloquear una manilla activa.`);
-      await c.query("UPDATE manillas SET est='Bloqueada' WHERE cod=$1", [cod]);
+      await c.query("UPDATE manillas SET est='Bloqueada' WHERE evento_id = $1 AND cod = $2", [E, cod]);
+      await aud(req, 'Bloqueó manilla', `#${cod}${req.body.motivo ? ' · ' + opcional(req.body.motivo, 120) : ''}`, c);
+    });
+    res.json({ cod });
+  }));
+
+  // Desbloquear: la manilla apareció y vuelve a usarse con su saldo.
+  app.post('/api/manillas/:cod/desbloquear', puede('manillas'), h(async (req, res) => {
+    abierto(req);
+    const cod = normCod(req.params.cod), E = evId(req);
+    await tx(async (c) => {
+      const m = await manillaPara(c, E, cod);
+      if (m.est !== 'Bloqueada') throw new Fallo(409, 'Solo se puede desbloquear una manilla bloqueada.');
+      await c.query("UPDATE manillas SET est='Activa' WHERE evento_id = $1 AND cod = $2", [E, cod]);
+      await aud(req, 'Desbloqueó manilla', `#${cod}`, c);
     });
     res.json({ cod });
   }));
 
   app.post('/api/manillas/:cod/liberar', puede('manillas'), h(async (req, res) => {
-    const cod = normCod(req.params.cod);
+    const cod = normCod(req.params.cod), E = evId(req);
     await tx(async (c) => {
-      const m = await manillaPara(c, cod);
+      const m = await manillaPara(c, E, cod);
       if (m.est !== 'Cerrada') throw new Fallo(409, 'Solo se puede liberar una manilla cerrada.');
       if (Number(m.saldo) > 0) throw new Fallo(409, 'La manilla tiene saldo: devuélvelo antes de liberarla.');
-      await c.query("UPDATE manillas SET est='Disponible', cli='', tipo='', saldo=0 WHERE cod=$1", [cod]);
+      await c.query("UPDATE manillas SET est='Disponible', cli='', doc='', tel='', tipo='', saldo=0, cortesia=0 WHERE evento_id = $1 AND cod = $2", [E, cod]);
     });
     res.json({ cod });
   }));
 
+  // Reponer una manilla perdida o dañada: la nueva recibe titular, saldo y crédito incluido.
   app.post('/api/manillas/:cod/reponer', puede('manillas'), h(async (req, res) => {
-    const vieja = normCod(req.params.cod), nueva = normCod(req.body.nueva);
+    abierto(req);
+    const vieja = normCod(req.params.cod), nueva = normCod(req.body.nueva), E = evId(req);
     if (vieja === nueva) throw new Fallo(400, 'La nueva manilla debe ser otra.');
     const r = await tx(async (c) => {
       // Bloquear en orden fijo para evitar bloqueos cruzados.
       const [a, b] = [vieja, nueva].sort();
-      const ma = await manillaPara(c, a), mb = await manillaPara(c, b);
+      const ma = await manillaPara(c, E, a), mb = await manillaPara(c, E, b);
       const o = a === vieja ? ma : mb, n = a === vieja ? mb : ma;
       if (o.est !== 'Bloqueada') throw new Fallo(409, 'Primero bloquea la manilla perdida.');
       if (n.est !== 'Disponible') throw new Fallo(409, 'La nueva manilla debe estar disponible.');
-      const s = Number(o.saldo);
-      await c.query("UPDATE manillas SET est='Activa', cli=$2, tipo=$3, saldo=$4 WHERE cod=$1", [nueva, o.cli, o.tipo, s]);
-      await c.query("UPDATE manillas SET est='Cerrada', saldo=0 WHERE cod=$1", [vieja]);
+      const s = Number(o.saldo), cs = Number(o.cortesia);
+      // La entrada de iPass pasa a la manilla nueva (primero se libera de la vieja: es única por evento).
+      await c.query("UPDATE manillas SET est='Cerrada', saldo=0, cortesia=0, entrada=NULL WHERE evento_id = $1 AND cod = $2", [E, vieja]);
+      await c.query("UPDATE manillas SET est='Activa', cli=$3, doc=$4, tel=$5, tipo=$6, saldo=$7, cortesia=$8, entrada=$9 WHERE evento_id = $1 AND cod = $2", [E, nueva, o.cli, o.doc, o.tel, o.tipo, s, cs, o.entrada]);
       if (s > 0) {
-        await c.query("INSERT INTO movimientos (tipo,cod,monto,punto,op) VALUES ('Traspaso',$1,$2,'Caja',$3),('Traspaso',$4,$5,'Caja',$3)", [vieja, -s, req.u.nombre, nueva, s]);
+        await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,cort,punto,op) VALUES ($1,'Traspaso',$2,$3,$4,'Caja',$5),($1,'Traspaso',$6,$7,$8,'Caja',$5)",
+          [E, vieja, -s, -cs, req.u.nombre, nueva, s, cs]);
       }
-      return { saldo: aUnidades(s) };
+      await aud(req, 'Repuso manilla', `#${vieja} → #${nueva} · saldo ${aUnidades(s)}`, c);
+      return { saldo: aUnidades(s), cortesia: aUnidades(cs) };
     });
     res.json({ nueva, ...r });
   }));
 
   // ---------- dinero ----------
   app.post('/api/recargas', puede('recargar'), h(async (req, res) => {
-    const cod = normCod(req.body.cod), monto = aCentavos(req.body.monto);
+    const cod = normCod(req.body.cod), monto = aCentavos(req.body.monto), E = evId(req);
     const metodo = texto(req.body.metodo, 'El método de recarga', 40);
     const idem = req.body.idem ? String(req.body.idem).slice(0, 80) : null;
     const r = await tx(async (c) => {
       // Reintento de una recarga ya registrada (doble clic o corte de conexión): no se vuelve a cargar.
       if (idem) {
-        const prev = (await c.query("SELECT id, t, cod, monto, met FROM movimientos WHERE idem = $1 AND tipo = 'Recarga'", [idem])).rows[0];
+        const prev = (await c.query("SELECT id, t, cod, monto, met, evento_id FROM movimientos WHERE idem = $1 AND tipo = 'Recarga'", [idem])).rows[0];
         if (prev) {
-          const s = Number((await c.query('SELECT saldo FROM manillas WHERE cod = $1', [prev.cod])).rows[0].saldo);
+          const s = Number((await c.query('SELECT saldo FROM manillas WHERE evento_id = $1 AND cod = $2', [prev.evento_id, prev.cod])).rows[0].saldo);
           return { repetido: true, id: Number(prev.id), t: new Date(prev.t).getTime(), monto: aUnidades(prev.monto), metodo: prev.met, antes: aUnidades(s - Number(prev.monto)), saldo: aUnidades(s) };
         }
       }
-      const ok = await c.query('SELECT 1 FROM metodos WHERE nombre=$1', [metodo]);
+      abierto(req);
+      const ok = await c.query('SELECT 1 FROM metodos WHERE evento_id = $1 AND nombre = $2', [E, metodo]);
       if (!ok.rowCount) throw new Fallo(400, 'Ese método de recarga no existe.');
-      const turno = await turnoRequerido(c, req.u);
-      const m = await manillaPara(c, cod);
+      // Punto de recarga opcional (si no se indica, queda como "Caja").
+      const pr = req.body.punto ? (await puntoPara(c, req, texto(req.body.punto, 'El punto', 40), ['recarga'], 'recarga')).nombre : 'Caja';
+      const turno = await turnoRequerido(c, req);
+      const m = await manillaPara(c, E, cod);
       if (m.est !== 'Activa') throw new Fallo(409, `La manilla #${cod} no está activa (${m.est.toLowerCase()}).`);
-      const u = await c.query('UPDATE manillas SET saldo = saldo + $2 WHERE cod=$1 RETURNING saldo', [cod, monto]);
-      const ins = await c.query("INSERT INTO movimientos (tipo,cod,monto,punto,op,met,turno_id,idem) VALUES ('Recarga',$1,$2,'Caja',$3,$4,$5,$6) RETURNING id, t", [cod, monto, req.u.nombre, metodo, turno ? turno.id : null, idem]);
-      return { id: Number(ins.rows[0].id), t: new Date(ins.rows[0].t).getTime(), monto: aUnidades(monto), metodo, antes: aUnidades(m.saldo), saldo: aUnidades(u.rows[0].saldo) };
+      const u = await c.query('UPDATE manillas SET saldo = saldo + $3 WHERE evento_id = $1 AND cod = $2 RETURNING saldo, cortesia', [E, cod, monto]);
+      const ins = await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,punto,op,met,turno_id,idem) VALUES ($1,'Recarga',$2,$3,$8,$4,$5,$6,$7) RETURNING id, t", [E, cod, monto, req.u.nombre, metodo, turno ? turno.id : null, idem, pr]);
+      return { id: Number(ins.rows[0].id), t: new Date(ins.rows[0].t).getTime(), monto: aUnidades(monto), metodo, antes: aUnidades(m.saldo), ...saldoInfo(u.rows[0]) };
     });
     res.status(201).json({ cod, ...r });
   }));
 
   app.post('/api/cobros', puede('cobrar'), h(async (req, res) => {
-    const cod = normCod(req.body.cod);
+    const cod = normCod(req.body.cod), E = evId(req);
     const punto = texto(req.body.punto, 'El punto de venta', 40);
     // Con productos, el servidor calcula el total con los precios guardados (no confía en el monto enviado).
     let monto, detalle = null, restringidos = [];
@@ -684,7 +1428,7 @@ function crearApp(pool) {
         if (!id || !(cant >= 1) || cant > 999) throw new Fallo(400, 'Cantidad de producto no válida.');
         pedidos.set(id, (pedidos.get(id) || 0) + cant);
       }
-      const { rows } = await pool.query('SELECT id, nombre, precio, restringido FROM productos WHERE punto = $1 AND id = ANY($2::bigint[])', [punto, [...pedidos.keys()]]);
+      const { rows } = await pool.query('SELECT id, nombre, precio, restringido FROM productos WHERE evento_id = $1 AND punto = $2 AND id = ANY($3::bigint[])', [E, punto, [...pedidos.keys()]]);
       if (rows.length !== pedidos.size) throw new Fallo(400, 'Algún producto no existe en este punto de venta.');
       detalle = rows.map((p) => ({ id: Number(p.id), nombre: p.nombre, cant: pedidos.get(Number(p.id)), precio: aUnidades(p.precio) }));
       restringidos = rows.filter((p) => p.restringido).map((p) => p.nombre);
@@ -693,34 +1437,36 @@ function crearApp(pool) {
       monto = aCentavos(req.body.monto);
     }
     const idem = req.body.idem ? String(req.body.idem).slice(0, 80) : null;
+    const bajos = [];
     const r = await tx(async (c) => {
       // Si este cobro ya se registró (reintento por corte de conexión), se devuelve el mismo resultado.
       if (idem) {
-        const prev = await c.query('SELECT cod, monto FROM movimientos WHERE idem=$1', [idem]);
+        const prev = await c.query("SELECT id, cod, monto, evento_id FROM movimientos WHERE idem = $1 AND tipo = 'Cobro'", [idem]);
         if (prev.rows[0]) {
-          const s = await c.query('SELECT saldo FROM manillas WHERE cod=$1', [prev.rows[0].cod]);
+          const s = await c.query('SELECT saldo, cortesia FROM manillas WHERE evento_id = $1 AND cod = $2', [prev.rows[0].evento_id, prev.rows[0].cod]);
           const saldo = Number(s.rows[0].saldo);
-          return { repetido: true, antes: aUnidades(saldo - Number(prev.rows[0].monto)), saldo: aUnidades(saldo) };
+          return { repetido: true, id: Number(prev.rows[0].id), monto: aUnidades(-prev.rows[0].monto), antes: aUnidades(saldo - Number(prev.rows[0].monto)), ...saldoInfo(s.rows[0]) };
         }
       }
-      const ok = await c.query('SELECT 1 FROM puntos WHERE nombre=$1', [punto]);
-      if (!ok.rowCount) throw new Fallo(400, 'Ese punto de venta no existe.');
-      const m = await manillaPara(c, cod);
+      abierto(req);
+      await puntoPara(c, req, punto, ['venta'], 'venta');
+      const m = await manillaPara(c, E, cod);
       if (m.est !== 'Activa') throw new Fallo(409, `Manilla #${cod} ${m.est.toLowerCase()}.`);
       if (Number(m.saldo) < monto) throw new Fallo(409, `Saldo insuficiente. Saldo: ${aUnidades(m.saldo)}.`);
       // Límites configurables: monto máximo por cobro, productos restringidos y tope diario por tipo de cliente.
-      const cfg = (await c.query('SELECT lim_cobro, zona FROM config WHERE id = 1')).rows[0];
-      if (Number(cfg.lim_cobro) > 0 && monto > Number(cfg.lim_cobro)) throw new Fallo(409, `Supera el monto máximo por cobro (${aUnidades(cfg.lim_cobro)}).`);
-      const tp = m.tipo ? (await c.query('SELECT tope_diario, restringido FROM tipos WHERE nombre = $1', [m.tipo])).rows[0] : null;
+      const zona = (await c.query('SELECT zona FROM config WHERE id = 1')).rows[0].zona;
+      const lim = Number(req.ev.lim_cobro);
+      if (lim > 0 && monto > lim) throw new Fallo(409, `Supera el monto máximo por cobro (${aUnidades(lim)}).`);
+      const tp = m.tipo ? (await c.query('SELECT tope_diario, restringido FROM tipos WHERE evento_id = $1 AND nombre = $2', [E, m.tipo])).rows[0] : null;
       if (tp && tp.restringido && restringidos.length) throw new Fallo(409, `Producto no permitido para clientes ${m.tipo}: ${restringidos.join(', ')}.`);
       // Con monto libre no se sabe qué se compra: si el punto vende productos restringidos, un cliente restringido debe pagar eligiendo productos.
       if (tp && tp.restringido && !detalle) {
-        const hay = await c.query('SELECT 1 FROM productos WHERE punto = $1 AND restringido LIMIT 1', [punto]);
+        const hay = await c.query('SELECT 1 FROM productos WHERE evento_id = $1 AND punto = $2 AND restringido LIMIT 1', [E, punto]);
         if (hay.rowCount) throw new Fallo(409, `Este punto vende productos restringidos: a clientes ${m.tipo} se les cobra eligiendo los productos, no con monto libre.`);
       }
       if (tp && Number(tp.tope_diario) > 0) {
-        const g = await c.query(`SELECT COALESCE(SUM(-monto),0) AS g FROM movimientos WHERE cod = $1 AND tipo IN ('Cobro','Anulación')
-          AND t >= (date_trunc('day', now() AT TIME ZONE $2) AT TIME ZONE $2)`, [cod, cfg.zona]);
+        const g = await c.query(`SELECT COALESCE(SUM(-monto),0) AS g FROM movimientos WHERE evento_id = $1 AND cod = $2 AND tipo IN ('Cobro','Anulación')
+          AND t >= (date_trunc('day', now() AT TIME ZONE $3) AT TIME ZONE $3)`, [E, cod, zona]);
         const gastado = Number(g.rows[0].g), queda = Number(tp.tope_diario) - gastado;
         if (monto > queda) throw new Fallo(409, `Supera el tope diario de ${aUnidades(tp.tope_diario)} para clientes ${m.tipo}. Hoy le queda ${aUnidades(Math.max(0, queda))}.`);
       }
@@ -730,36 +1476,53 @@ function crearApp(pool) {
         const cant = (id) => detalle.find((d) => d.id === Number(id)).cant;
         const sin = st.rows.filter((p) => p.stock != null && p.stock < cant(p.id));
         if (sin.length) throw new Fallo(409, 'Sin stock suficiente: ' + sin.map((p) => `${p.nombre} (quedan ${p.stock})`).join(', ') + '.');
-        for (const p of st.rows) if (p.stock != null) await c.query('UPDATE productos SET stock = stock - $2 WHERE id = $1', [p.id, cant(p.id)]);
+        for (const p of st.rows) {
+          if (p.stock == null) continue;
+          const q = (await c.query('UPDATE productos SET stock = stock - $2 WHERE id = $1 RETURNING stock, stock_min', [p.id, cant(p.id)])).rows[0];
+          // Avisa una sola vez: cuando esta venta cruza el mínimo (o lo agota).
+          const lim = q.stock_min ?? 0, antes = q.stock + cant(p.id);
+          if (q.stock <= lim && antes > lim) {
+            bajos.push({ nombre: p.nombre, stock: q.stock });
+            await c.query("INSERT INTO auditoria (usuario, accion, detalle, evento_id) VALUES ('Sistema', 'Alerta de stock', $1, $2)", [`${punto} · ${p.nombre}: quedan ${q.stock}${q.stock_min != null ? ' (mínimo ' + q.stock_min + ')' : ''}`, E]);
+          }
+        }
       }
-      const u = await c.query('UPDATE manillas SET saldo = saldo - $2 WHERE cod=$1 RETURNING saldo', [cod, monto]);
-      const ins = await c.query("INSERT INTO movimientos (tipo,cod,monto,punto,op,idem,detalle) VALUES ('Cobro',$1,$2,$3,$4,$5,$6) RETURNING id, t", [cod, -monto, punto, req.u.nombre, idem, detalle ? JSON.stringify(detalle) : null]);
-      return { id: Number(ins.rows[0].id), t: new Date(ins.rows[0].t).getTime(), monto: aUnidades(monto), detalle, antes: aUnidades(m.saldo), saldo: aUnidades(u.rows[0].saldo) };
+      // El crédito incluido se gasta primero.
+      const cort = Math.min(Number(m.cortesia), monto);
+      const u = await c.query('UPDATE manillas SET saldo = saldo - $3, cortesia = cortesia - $4 WHERE evento_id = $1 AND cod = $2 RETURNING saldo, cortesia', [E, cod, monto, cort]);
+      const ins = await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,cort,punto,op,idem,detalle) VALUES ($1,'Cobro',$2,$3,$4,$5,$6,$7,$8) RETURNING id, t",
+        [E, cod, -monto, -cort, punto, req.u.nombre, idem, detalle ? JSON.stringify(detalle) : null]);
+      return { id: Number(ins.rows[0].id), t: new Date(ins.rows[0].t).getTime(), monto: aUnidades(monto), detalle, antes: aUnidades(m.saldo), stockBajo: bajos, ...saldoInfo(u.rows[0]) };
     });
     res.status(201).json({ cod, ...r });
   }));
 
+  // Cierre de cuenta. Al devolver, solo el saldo propio vuelve en dinero; el crédito incluido vence.
   app.post('/api/cierre/:cod', puede('cerrar'), h(async (req, res) => {
-    const cod = normCod(req.params.cod), accion = req.body.accion;
+    abierto(req);
+    const cod = normCod(req.params.cod), accion = req.body.accion, E = evId(req), ev = req.ev;
     const r = await tx(async (c) => {
-      const pol = (await c.query('SELECT * FROM config WHERE id=1')).rows[0];
-      const m = await manillaPara(c, cod);
+      const m = await manillaPara(c, E, cod);
       if (m.est !== 'Activa') throw new Fallo(409, `La manilla #${cod} está ${m.est.toLowerCase()}.`);
-      const s = Number(m.saldo);
+      const s = Number(m.saldo), cs = Number(m.cortesia), propio = s - cs;
       if (accion === 'devolver') {
-        if (!pol.pol_devolver) throw new Fallo(403, 'La devolución de saldo está desactivada.');
-        const turno = s > 0 ? await turnoRequerido(c, req.u) : null;
-        if (s > 0) await c.query("INSERT INTO movimientos (tipo,cod,monto,punto,op,turno_id) VALUES ('Devolución',$1,$2,'Caja',$3,$4)", [cod, -s, req.u.nombre, turno ? turno.id : null]);
-        await c.query("UPDATE manillas SET est='Disponible', cli='', tipo='', saldo=0 WHERE cod=$1", [cod]);
-        return { mensaje: 'Saldo devuelto. La manilla quedó disponible.', devuelto: aUnidades(s) };
+        if (!ev.pol_devolver) throw new Fallo(403, 'La devolución de saldo está desactivada.');
+        const turno = propio > 0 ? await turnoRequerido(c, req) : null;
+        if (propio > 0) await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,punto,op,turno_id) VALUES ($1,'Devolución',$2,$3,'Caja',$4,$5)", [E, cod, -propio, req.u.nombre, turno ? turno.id : null]);
+        if (cs > 0) await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,cort,punto,op,motivo) VALUES ($1,'Vencimiento',$2,$3,$3,'Caja',$4,'El crédito incluido no se devuelve en dinero')", [E, cod, -cs, req.u.nombre]);
+        await c.query("UPDATE manillas SET est='Disponible', cli='', doc='', tel='', tipo='', saldo=0, cortesia=0 WHERE evento_id = $1 AND cod = $2", [E, cod]);
+        return {
+          mensaje: 'Saldo devuelto. La manilla quedó disponible.' + (cs > 0 ? ` El crédito incluido (${aUnidades(cs)}) no se devuelve.` : ''),
+          devuelto: aUnidades(propio), cortesiaVencida: aUnidades(cs),
+        };
       }
       if (accion === 'mantener') {
-        if (!pol.pol_mantener) throw new Fallo(403, 'Mantener saldo está desactivado.');
+        if (!ev.pol_mantener) throw new Fallo(403, 'Mantener saldo está desactivado.');
         return { mensaje: 'Saldo guardado para la próxima visita.' };
       }
       if (accion === 'cerrar') {
-        if (!pol.pol_cerrar) throw new Fallo(403, 'Cerrar manillas está desactivado.');
-        await c.query("UPDATE manillas SET est='Cerrada' WHERE cod=$1", [cod]);
+        if (!ev.pol_cerrar) throw new Fallo(403, 'Cerrar manillas está desactivado.');
+        await c.query("UPDATE manillas SET est='Cerrada' WHERE evento_id = $1 AND cod = $2", [E, cod]);
         return { mensaje: `Manilla #${cod} cerrada.` + (s > 0 ? ` Conserva ${aUnidades(s)} de saldo.` : '') };
       }
       throw new Fallo(400, 'Acción no válida.');
@@ -776,20 +1539,20 @@ function crearApp(pool) {
     return n;
   }
   app.post('/api/productos', puede('configurar'), h(async (req, res) => {
-    const punto = texto(req.body.punto, 'El punto de venta', 40);
+    const punto = texto(req.body.punto, 'El punto de venta', 40), E = evId(req);
     const nombre = texto(req.body.nombre, 'El nombre del producto', 40);
     const precio = aCentavos(req.body.precio);
-    const stock = leerStock(req.body.stock);
-    const ok = await pool.query('SELECT 1 FROM puntos WHERE nombre = $1', [punto]);
+    const stock = leerStock(req.body.stock), stockMin = leerStock(req.body.stockMin);
+    const ok = await pool.query('SELECT 1 FROM puntos WHERE evento_id = $1 AND nombre = $2', [E, punto]);
     if (!ok.rowCount) throw new Fallo(400, 'Ese punto de venta no existe.');
-    const r = await pool.query('INSERT INTO productos (punto, nombre, precio, restringido, stock) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING', [punto, nombre, precio, !!req.body.restringido, stock]);
+    const r = await pool.query('INSERT INTO productos (evento_id, punto, nombre, precio, restringido, stock, stock_min) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING', [E, punto, nombre, precio, !!req.body.restringido, stock, stockMin]);
     if (!r.rowCount) throw new Fallo(409, 'Ese producto ya existe en este punto.');
-    await auditar(req.u.nombre, 'Creó producto', `${punto} · ${nombre} · ${aUnidades(precio)}`);
+    await aud(req, 'Creó producto', `${punto} · ${nombre} · ${aUnidades(precio)}`);
     res.status(201).json({ ok: true });
   }));
   app.put('/api/productos/:id', puede('configurar'), h(async (req, res) => {
     const id = Number(req.params.id) || 0;
-    const { rows } = await pool.query('SELECT * FROM productos WHERE id = $1', [id]);
+    const { rows } = await pool.query('SELECT * FROM productos WHERE id = $1 AND evento_id = $2', [id, evId(req)]);
     const p = rows[0];
     if (!p) throw new Fallo(404, 'Producto no encontrado.');
     const nombre = req.body.nombre === undefined ? p.nombre : texto(req.body.nombre, 'El nombre del producto', 40);
@@ -797,29 +1560,28 @@ function crearApp(pool) {
     try {
       const restr = req.body.restringido === undefined ? p.restringido : !!req.body.restringido;
       const stock = req.body.stock === undefined ? p.stock : leerStock(req.body.stock);
-      await pool.query('UPDATE productos SET nombre = $2, precio = $3, restringido = $4, stock = $5 WHERE id = $1', [id, nombre, precio, restr, stock]);
-      if (stock !== p.stock) await auditar(req.u.nombre, 'Cambió stock', `${p.punto} · ${nombre}: ${p.stock ?? 'sin control'} → ${stock ?? 'sin control'}`);
+      const stockMin = req.body.stockMin === undefined ? p.stock_min : leerStock(req.body.stockMin);
+      await pool.query('UPDATE productos SET nombre = $2, precio = $3, restringido = $4, stock = $5, stock_min = $6 WHERE id = $1', [id, nombre, precio, restr, stock, stockMin]);
+      if (stock !== p.stock) await aud(req, 'Cambió stock', `${p.punto} · ${nombre}: ${p.stock ?? 'sin control'} → ${stock ?? 'sin control'}`);
     } catch (e) {
       if (e.code === '23505') throw new Fallo(409, 'Ya existe otro producto con ese nombre en este punto.');
       throw e;
     }
-    await auditar(req.u.nombre, 'Editó producto', `${p.punto} · ${p.nombre} ${aUnidades(p.precio)} → ${nombre} ${aUnidades(precio)}`);
+    await aud(req, 'Editó producto', `${p.punto} · ${p.nombre} ${aUnidades(p.precio)} → ${nombre} ${aUnidades(precio)}`);
     res.json({ ok: true });
   }));
   app.delete('/api/productos/:id', puede('configurar'), h(async (req, res) => {
-    const r = await pool.query('DELETE FROM productos WHERE id = $1 RETURNING punto, nombre', [Number(req.params.id) || 0]);
-    if (r.rows[0]) await auditar(req.u.nombre, 'Quitó producto', `${r.rows[0].punto} · ${r.rows[0].nombre}`);
+    const r = await pool.query('DELETE FROM productos WHERE id = $1 AND evento_id = $2 RETURNING punto, nombre', [Number(req.params.id) || 0, evId(req)]);
+    if (r.rows[0]) await aud(req, 'Quitó producto', `${r.rows[0].punto} · ${r.rows[0].nombre}`);
     res.json({ ok: true });
   }));
 
   // ---------- clave de consulta ----------
-  // Cada manilla tiene una clave de 6 caracteres derivada de su código y del secreto del negocio.
+  // Cada manilla tiene una clave de 6 caracteres derivada de su código y del secreto de su evento.
   // Va impresa en la etiqueta (y dentro del QR): sin ella no se puede consultar el saldo de otra manilla.
   const LETRAS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let secretoCache = null;
-  async function claveDe(cod) {
-    if (!secretoCache) secretoCache = (await pool.query('SELECT secreto FROM config WHERE id = 1')).rows[0].secreto;
-    const b = crypto.createHmac('sha256', secretoCache).update('consulta|' + cod).digest();
+  function claveDe(ev, cod) {
+    const b = crypto.createHmac('sha256', ev.secreto).update('consulta|' + cod).digest();
     let s = ''; for (let i = 0; i < 6; i++) s += LETRAS[b[i] % 32];
     return s;
   }
@@ -827,12 +1589,13 @@ function crearApp(pool) {
     const d = Math.floor(Number(req.query.desde)), hh = Math.floor(Number(req.query.hasta));
     if (!(d >= 1) || !(hh >= d) || hh - d > 499) throw new Fallo(400, 'Rango no válido (máximo 500 etiquetas).');
     const L = [];
-    for (let i = d; i <= hh; i++) { const cod = String(i).padStart(6, '0'); L.push({ cod, clave: await claveDe(cod) }); }
+    for (let i = d; i <= hh; i++) { const cod = String(i).padStart(6, '0'); L.push({ cod, clave: claveDe(req.ev, cod) }); }
     res.json(L);
   }));
 
   // ---------- consulta pública de saldo ----------
   // Solo devuelve estado y saldo (sin nombre ni historial). Límite de consultas por IP.
+  // El código puede repetirse entre eventos: la clave indica a cuál pertenece la manilla.
   const consultas = new Map();
   app.get('/api/saldo/:cod', h(async (req, res) => {
     const ahora = Date.now(), ip = req.ip || 'x';
@@ -842,33 +1605,35 @@ function crearApp(pool) {
     if (consultas.size > 5000) consultas.clear();
     const cod = normCod(req.params.cod);
     const k = String(req.query.k || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-    const bien = await claveDe(cod);
-    if (k.length !== 6 || !crypto.timingSafeEqual(Buffer.from(k), Buffer.from(bien))) throw new Fallo(404, 'Código o clave incorrectos. Revisa la etiqueta de tu manilla.');
-    const { rows } = await pool.query('SELECT m.est, m.saldo, c.moneda FROM manillas m, config c WHERE m.cod = $1 AND c.id = 1', [cod]);
-    if (!rows[0] || rows[0].est === 'Disponible') throw new Fallo(404, 'No encontramos una manilla activa con ese código.');
+    const mal = new Fallo(404, 'Código o clave incorrectos. Revisa la etiqueta de tu manilla.');
+    if (k.length !== 6) throw mal;
+    const cands = (await pool.query('SELECT m.evento_id, m.est, m.saldo, m.cortesia, e.secreto, e.moneda, e.nombre FROM manillas m JOIN eventos e ON e.id = m.evento_id WHERE m.cod = $1 ORDER BY (e.fin IS NULL) DESC, e.id DESC', [cod])).rows;
+    const m = cands.find((x) => crypto.timingSafeEqual(Buffer.from(k), Buffer.from(claveDe(x, cod))));
+    if (!m) throw mal;
+    if (m.est === 'Disponible') throw new Fallo(404, 'No encontramos una manilla activa con ese código.');
     // Últimos movimientos, sin nombre de cliente ni de operador.
-    const mv = await pool.query(`SELECT t, tipo, monto, punto, detalle FROM movimientos WHERE cod = $1 AND tipo IN ('Recarga','Cobro','Anulación','Devolución')
-      AND t >= COALESCE((SELECT MAX(t) FROM movimientos WHERE cod = $1 AND tipo = 'Devolución'), '-infinity') ORDER BY id DESC LIMIT 10`, [cod]);
+    const mv = await pool.query(`SELECT t, tipo, monto, punto, detalle FROM movimientos WHERE evento_id = $1 AND cod = $2 AND tipo IN ('Recarga','Cobro','Anulación','Devolución','Crédito','Ajuste')
+      AND t >= COALESCE((SELECT MAX(t) FROM movimientos WHERE evento_id = $1 AND cod = $2 AND tipo = 'Devolución'), '-infinity') ORDER BY id DESC LIMIT 10`, [m.evento_id, cod]);
     res.json({
-      cod, estado: rows[0].est, saldo: aUnidades(rows[0].saldo), moneda: rows[0].moneda,
-      movs: mv.rows.filter((m) => m.tipo !== 'Devolución').map((m) => ({ t: new Date(m.t).getTime(), tipo: m.tipo, monto: aUnidades(m.monto), punto: m.tipo === 'Recarga' ? null : m.punto,
-        detalle: (m.detalle || []).map((d) => `${d.cant} × ${d.nombre}`).join(', ') || null })),
+      cod, evento: m.nombre, estado: m.est, saldo: aUnidades(m.saldo), cortesia: aUnidades(m.cortesia), moneda: m.moneda,
+      movs: mv.rows.filter((x) => x.tipo !== 'Devolución').map((x) => ({ t: new Date(x.t).getTime(), tipo: x.tipo, monto: aUnidades(x.monto), punto: ['Cobro', 'Anulación'].includes(x.tipo) ? x.punto : null,
+        detalle: (x.detalle || []).map((d) => `${d.cant} × ${d.nombre}`).join(', ') || null })),
     });
   }));
 
   // ---------- cierre de jornada ----------
-  // Resumen de un día (en la zona horaria del negocio) para imprimir o guardar en PDF.
+  // Resumen de un día del evento (en la zona horaria del negocio) para imprimir o guardar en PDF.
   app.get('/api/jornada', puede('reportes'), h(async (req, res) => {
-    const cfg = (await pool.query('SELECT * FROM config WHERE id = 1')).rows[0];
+    const cfg = (await pool.query('SELECT * FROM config WHERE id = 1')).rows[0], E = evId(req);
     let fecha = String(req.query.fecha || '');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) {
       fecha = (await pool.query("SELECT to_char(now() AT TIME ZONE $1, 'YYYY-MM-DD') AS f", [cfg.zona])).rows[0].f;
     }
     const dia = (col) => `${col} >= ($1::date::timestamp AT TIME ZONE $2) AND ${col} < (($1::date + 1)::timestamp AT TIME ZONE $2)`;
-    const mv = (await pool.query(`SELECT id, t, tipo, cod, monto, punto, op, met, anula, motivo, detalle FROM movimientos WHERE ${dia('t')} ORDER BY id`, [fecha, cfg.zona])).rows
+    const mv = (await pool.query(`SELECT id, t, tipo, cod, monto, punto, op, met, anula, motivo, detalle FROM movimientos WHERE evento_id = $3 AND ${dia('t')} ORDER BY id`, [fecha, cfg.zona, E])).rows
       .map((m) => ({ ...m, id: Number(m.id), anula: m.anula ? Number(m.anula) : null, monto: Number(m.monto) }));
-    const tu = (await pool.query(`SELECT * FROM turnos WHERE ${dia('abierto')} ORDER BY id`, [fecha, cfg.zona])).rows;
-    const pend = (await pool.query("SELECT COALESCE(SUM(saldo),0) AS s, COUNT(*) FILTER (WHERE est='Activa') AS a FROM manillas")).rows[0];
+    const tu = (await pool.query(`SELECT * FROM turnos WHERE evento_id = $3 AND ${dia('abierto')} ORDER BY id`, [fecha, cfg.zona, E])).rows;
+    const pend = (await pool.query("SELECT COALESCE(SUM(saldo),0) AS s, COUNT(*) FILTER (WHERE est='Activa') AS a FROM manillas WHERE evento_id = $1", [E])).rows[0];
     const anulados = new Set(mv.filter((m) => m.anula).map((m) => m.anula));
     const suma = (L) => L.reduce((a, m) => a + Math.abs(m.monto), 0);
     const agrupar = (L, k) => {
@@ -880,13 +1645,17 @@ function crearApp(pool) {
     const cobros = de('Cobro').filter((m) => !anulados.has(m.id));
     const prod = {};
     for (const m of cobros) for (const d of m.detalle || []) { const x = (prod[d.nombre] ||= { n: 0, total: 0 }); x.n += d.cant; x.total += Math.round(d.precio * 100) * d.cant; }
+    const neto = (t) => aUnidades(de(t).reduce((a, m) => a + m.monto, 0));
     res.json({
-      fecha, zona: cfg.zona, generado: Date.now(), marca: marcaDe(cfg), moneda: cfg.moneda,
+      fecha, zona: cfg.zona, generado: Date.now(), marca: marcaDe(cfg), moneda: req.ev.moneda, evento: fmtEvento(req.ev),
       totales: {
         recargas: aUnidades(suma(de('Recarga'))), nRecargas: de('Recarga').length,
         cobros: aUnidades(suma(cobros)), nCobros: cobros.length,
         anulaciones: aUnidades(suma(de('Anulación'))), nAnulaciones: de('Anulación').length,
         devoluciones: aUnidades(suma(de('Devolución'))), nDevoluciones: de('Devolución').length,
+        ajustes: neto('Ajuste'), nAjustes: de('Ajuste').length,
+        creditos: neto('Crédito'), nCreditos: de('Crédito').length,
+        vencimientos: aUnidades(suma(de('Vencimiento'))), nVencimientos: de('Vencimiento').length,
         ticket: cobros.length ? aUnidades(Math.round(suma(cobros) / cobros.length)) : 0,
         manillasUsadas: new Set(mv.map((m) => m.cod)).size,
         saldoPendiente: aUnidades(pend.s), manillasActivas: Number(pend.a),
@@ -897,29 +1666,32 @@ function crearApp(pool) {
       porVendedor: agrupar(cobros, 'op'),
       productos: Object.entries(prod).map(([nombre, x]) => ({ nombre, n: x.n, total: aUnidades(x.total) })).sort((a, b) => b.total - a.total).slice(0, 15),
       anulaciones: de('Anulación').map((m) => ({ id: m.id, t: new Date(m.t).getTime(), cod: m.cod, punto: m.punto, op: m.op, monto: aUnidades(m.monto), motivo: m.motivo, anula: m.anula })),
+      ajustes: de('Ajuste').map((m) => ({ id: m.id, t: new Date(m.t).getTime(), cod: m.cod, op: m.op, monto: aUnidades(m.monto), motivo: m.motivo })),
       turnos: tu.map(fmtTurno),
     });
   }));
 
   // ---------- respaldo ----------
-  // Descarga de todos los datos en un archivo JSON (sin claves ni sesiones).
-  app.get('/api/respaldo', puede('configurar'), h(async (req, res) => {
+  // Descarga de todos los datos (todos los eventos) en un archivo JSON (sin claves, secretos ni sesiones).
+  app.get('/api/respaldo', puede('configurar', false), h(async (req, res) => {
     const q = async (sql) => (await pool.query(sql)).rows;
     const datos = {
-      sistema: 'sistema-cashless', version: 1, generado: new Date().toISOString(), nota: 'Montos en centavos.',
-      config: await q('SELECT * FROM config'),
+      sistema: 'sistema-cashless', version: 2, generado: new Date().toISOString(), nota: 'Montos en centavos.',
+      config: (await q('SELECT * FROM config')).map(({ secreto, ...x }) => x),
+      eventos: (await q('SELECT * FROM eventos ORDER BY id')).map(({ secreto, ...x }) => x),
       usuarios: await q('SELECT id, nombre, rol, creado FROM usuarios ORDER BY creado'),
-      puntos: await q('SELECT * FROM puntos ORDER BY creado'),
-      tipos: await q('SELECT * FROM tipos ORDER BY creado'),
-      metodos: await q('SELECT * FROM metodos ORDER BY creado'),
+      usuarios_eventos: await q('SELECT * FROM usuarios_eventos ORDER BY evento_id, usuario_id'),
+      puntos: await q('SELECT * FROM puntos ORDER BY evento_id, creado'),
+      puntos_usuarios: await q('SELECT * FROM puntos_usuarios ORDER BY evento_id, punto'),
+      tipos: await q('SELECT * FROM tipos ORDER BY evento_id, creado'),
+      metodos: await q('SELECT * FROM metodos ORDER BY evento_id, creado'),
       productos: await q('SELECT * FROM productos ORDER BY id'),
-      manillas: await q('SELECT * FROM manillas ORDER BY cod'),
+      manillas: await q('SELECT * FROM manillas ORDER BY evento_id, cod'),
       movimientos: await q('SELECT * FROM movimientos ORDER BY id'),
       turnos: await q('SELECT * FROM turnos ORDER BY id'),
-      eventos: await q('SELECT * FROM eventos ORDER BY id'),
       auditoria: await q('SELECT * FROM auditoria ORDER BY id'),
     };
-    await auditar(req.u.nombre, 'Descargó un respaldo', `${datos.manillas.length} manillas, ${datos.movimientos.length} movimientos`);
+    await auditar(req.u.nombre, 'Descargó un respaldo', `${datos.eventos.length} eventos, ${datos.manillas.length} manillas, ${datos.movimientos.length} movimientos`);
     const f = new Date().toISOString().slice(0, 10);
     res.set('Content-Disposition', `attachment; filename="respaldo-cashless-${f}.json"`);
     res.type('application/json').send(JSON.stringify(datos, null, 1));
@@ -927,14 +1699,14 @@ function crearApp(pool) {
 
   // ---------- datos de demostración ----------
   // Cada rubro trae sus puntos, productos, tipos de cliente y métodos para presentar el sistema.
-  // Productos: [nombre, precio, restringido]; tipos: [nombre, tope diario, con restricción].
+  // Productos: [nombre, precio, restringido]; tipos: [nombre, tope diario, con restricción, crédito incluido].
   const RUBROS = {
     evento: {
       nombre: 'Festival / evento', marca: ['Festival Cashless', 'Paga con tu manilla en todo el evento', '#7c3aed'],
       puntos: { 'Barra principal': [['Cerveza', 25, 1], ['Gaseosa', 12], ['Agua', 8], ['Trago de la casa', 35, 1]],
         'Patio de comidas': [['Hamburguesa', 45], ['Salchipapa', 30], ['Empanada', 10], ['Porción de pizza', 22]],
         'Merchandising': [['Gorra', 60], ['Polera oficial', 90], ['Llavero', 15]] },
-      tipos: [['General', 0, false], ['VIP', 0, false], ['Menor de edad', 150, true]],
+      tipos: [['General', 0, false, 0], ['VIP', 0, false, 50], ['Menor de edad', 150, true, 0]],
       metodos: ['Efectivo', 'QR', 'Tarjeta'], recargas: [100, 150, 200, 300],
     },
     hotel: {
@@ -942,14 +1714,14 @@ function crearApp(pool) {
       puntos: { 'Restaurante': [['Desayuno buffet', 70], ['Almuerzo ejecutivo', 85], ['Cena a la carta', 120]],
         'Bar de la piscina': [['Cóctel', 45, 1], ['Jugo natural', 20], ['Cerveza', 25, 1], ['Agua', 10]],
         'Spa': [['Masaje relajante', 250], ['Sauna', 80]], 'Tienda': [['Bloqueador solar', 65], ['Toalla', 90]] },
-      tipos: [['Huésped', 0, false], ['Socio', 0, false], ['Niño', 100, true]],
+      tipos: [['Huésped', 0, false, 0], ['Socio', 0, false, 100], ['Niño', 100, true, 0]],
       metodos: ['Efectivo', 'Tarjeta', 'Cargo a la habitación'], recargas: [300, 500, 800],
     },
     colegio: {
       nombre: 'Colegio / universidad', marca: ['Colegio Cashless', 'Recreo sin efectivo', '#16a34a'],
       puntos: { 'Cafetería': [['Sándwich', 12], ['Salteña', 8], ['Jugo', 6], ['Fruta', 4]],
         'Kiosco': [['Galletas', 5], ['Chocolate', 7, 1], ['Agua', 4]], 'Librería': [['Cuaderno', 15], ['Bolígrafo', 3], ['Fotocopia', 1]] },
-      tipos: [['Estudiante', 0, false], ['Docente', 0, false], ['Estudiante primaria', 40, true]],
+      tipos: [['Estudiante', 0, false, 0], ['Docente', 0, false, 0], ['Estudiante primaria', 40, true, 0]],
       metodos: ['Efectivo', 'QR', 'Transferencia'], recargas: [50, 100, 150],
     },
     parque: {
@@ -957,68 +1729,67 @@ function crearApp(pool) {
       puntos: { 'Juegos': [['Montaña rusa', 30], ['Carros chocones', 20], ['Rueda de la fortuna', 15]],
         'Comidas': [['Pipocas', 12], ['Hot dog', 18], ['Gaseosa', 10], ['Helado', 10]],
         'Souvenirs': [['Peluche', 55], ['Foto recuerdo', 25]] },
-      tipos: [['Adulto', 0, false], ['Grupo escolar', 80, false], ['Niño', 120, false]],
+      tipos: [['Adulto', 0, false, 0], ['Grupo escolar', 80, false, 0], ['Niño', 120, false, 0]],
       metodos: ['Efectivo', 'QR', 'Tarjeta'], recargas: [80, 120, 200],
     },
   };
   app.get('/api/demo/rubros', h(async (_req, res) => res.json(Object.entries(RUBROS).map(([id, r]) => ({ id, nombre: r.nombre })))));
 
+  // Carga la demo en el evento en uso (debe estar vacío): tres jornadas de operación dentro del mismo evento.
   app.post('/api/demo', puede('configurar'), h(async (req, res) => {
     const id = Object.hasOwn(RUBROS, String(req.body?.rubro)) ? req.body.rubro : 'evento';
-    const R = RUBROS[id];
+    const R = RUBROS[id], E = evId(req);
+    abierto(req);
     const r = await tx(async (c) => {
-      const usado = await c.query('SELECT (SELECT COUNT(*) FROM manillas) + (SELECT COUNT(*) FROM movimientos) + (SELECT COUNT(*) FROM puntos) + (SELECT COUNT(*) FROM eventos) AS n');
-      if (Number(usado.rows[0].n) > 0) throw new Fallo(409, 'Los datos de demostración solo se cargan en un sistema vacío. Usa "Borrar todos los datos" primero.');
+      const usado = await c.query('SELECT (SELECT COUNT(*) FROM manillas WHERE evento_id = $1) + (SELECT COUNT(*) FROM movimientos WHERE evento_id = $1) + (SELECT COUNT(*) FROM puntos WHERE evento_id = $1) AS n', [E]);
+      if (Number(usado.rows[0].n) > 0) throw new Fallo(409, 'Los datos de demostración solo se cargan en un evento vacío. Crea un evento nuevo o usa "Borrar todos los datos".');
       const prod = {};
       for (const [p, lista] of Object.entries(R.puntos)) {
-        await c.query('INSERT INTO puntos (nombre) VALUES ($1)', [p]);
+        await c.query('INSERT INTO puntos (evento_id, nombre) VALUES ($1, $2)', [E, p]);
         prod[p] = [];
         for (const [n, pr, rest] of lista) {
-          const x = await c.query('INSERT INTO productos (punto, nombre, precio, restringido) VALUES ($1,$2,$3,$4) RETURNING id', [p, n, pr * 100, !!rest]);
+          const x = await c.query('INSERT INTO productos (evento_id, punto, nombre, precio, restringido) VALUES ($1,$2,$3,$4,$5) RETURNING id', [E, p, n, pr * 100, !!rest]);
           prod[p].push({ id: Number(x.rows[0].id), nombre: n, precio: pr * 100, rest: !!rest });
         }
       }
-      for (const m of R.metodos) await c.query('INSERT INTO metodos (nombre) VALUES ($1)', [m]);
-      for (const [t, tope, rest] of R.tipos) await c.query('INSERT INTO tipos (nombre, tope_diario, restringido) VALUES ($1,$2,$3)', [t, tope * 100, rest]);
+      for (const m of R.metodos) await c.query('INSERT INTO metodos (evento_id, nombre) VALUES ($1, $2)', [E, m]);
+      for (const [t, tope, rest, cred] of R.tipos) await c.query('INSERT INTO tipos (evento_id, nombre, tope_diario, restringido, credito) VALUES ($1,$2,$3,$4,$5)', [E, t, tope * 100, rest, cred * 100]);
       // La marca de ejemplo solo se aplica si todavía no se personalizó.
       await c.query("UPDATE config SET marca_nombre=$1, marca_lema=$2, marca_color=$3 WHERE id=1 AND marca_nombre='Sistema Cashless' AND marca_logo IS NULL", R.marca);
       const cods = Array.from({ length: 60 }, (_, i) => pad(i + 1));
-      await c.query('INSERT INTO manillas (cod) SELECT unnest($1::text[])', [cods]);
+      await c.query('INSERT INTO manillas (evento_id, cod) SELECT $1, unnest($2::text[])', [E, cods]);
       const nombres = ['Ana Rojas', 'Luis Vargas', 'María Quispe', 'Jorge Flores', 'Sofía Mamani', 'Diego Choque', 'Valeria Rivero', 'Carlos Gutiérrez', 'Lucía Paz', 'Andrés Soliz',
         'Camila Torrez', 'Mateo Arce', 'Daniela Vaca', 'Sebastián Ríos', 'Paola Méndez', 'Rodrigo Salas'];
       // generador determinista para que la demo sea igual cada vez
       let seed = 7; const rnd = () => ((seed = (seed * 9301 + 49297) % 233280) / 233280);
       const pick = (a) => a[Math.floor(rnd() * a.length)];
-      const zona = (await c.query('SELECT zona FROM config WHERE id = 1')).rows[0].zona;
       const H = 3600000, ahora = Date.now();
-      // Tres jornadas: anteayer y ayer (cerradas) y hoy (abierta). Nada queda en el futuro.
+      // Tres jornadas: anteayer y ayer (con turno cerrado) y hoy (turno abierto). Nada queda en el futuro.
       const noches = [
         { ini: ahora - 50 * H, dur: 8 * H, cerrada: true, falta: 0 },
         { ini: ahora - 26 * H, dur: 8 * H, cerrada: true, falta: 2000 },
         { ini: ahora - 5 * H, dur: 5 * H - 10 * 60000, cerrada: false, falta: 0 },
       ];
-      const ins = (cols, vals) => c.query(`INSERT INTO movimientos (${cols}) VALUES (${vals.map((_, i) => '$' + (i + 1)).join(',')}) RETURNING id`, vals);
-      const vendidos = {};
-      let movs = 0, activas = 0, eventos = 0;
+      await c.query('UPDATE eventos SET inicio = $2 WHERE id = $1', [E, new Date(noches[0].ini - H)]);
+      const ins = (cols, vals) => c.query(`INSERT INTO movimientos (evento_id,${cols}) VALUES ($1,${vals.map((_, i) => '$' + (i + 2)).join(',')}) RETURNING id`, [E, ...vals]);
+      let movs = 0, activas = 0;
       for (const [k, N] of noches.entries()) {
-        const dia = new Date(N.ini).toLocaleDateString('es-BO', { weekday: 'long', day: 'numeric', month: 'long', timeZone: zona });
-        const fin = N.cerrada ? new Date(N.ini + N.dur) : null;
-        const ev = (await c.query('INSERT INTO eventos (nombre, inicio, fin, abrio, cerro) VALUES ($1,$2,$3,$4,$5) RETURNING id',
-          [`${R.nombre.split(' /')[0]} · ${dia.charAt(0).toUpperCase() + dia.slice(1)}`, new Date(N.ini), fin, 'Supervisor', fin ? 'Supervisor' : null])).rows[0].id;
-        eventos++;
-        const turno = (await c.query('INSERT INTO turnos (usuario_id, usuario, abierto, inicial) VALUES ($1,$2,$3,$4) RETURNING id', ['u3', 'Caja 1', new Date(N.ini - 15 * 60000), 50000])).rows[0].id;
+        // El turno de la caja de demostración queda cerrado salvo el de hoy, que se deja abierto solo si no tiene otro.
+        const turno = (await c.query('INSERT INTO turnos (usuario_id, usuario, abierto, inicial, evento_id, cerrado) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id',
+          ['u3', 'Caja 1', new Date(N.ini - 15 * 60000), 50000, E, N.cerrada ? new Date(N.ini + N.dur + 20 * 60000) : new Date(ahora - 60000)])).rows[0].id;
         let efectivo = 0, devuelto = 0;
         const cobros = [];
         for (let j = 0; j < 12; j++) {
           const i = k * 12 + j, cod = cods[i];
-          const [tipo, , rest] = i % 7 === 0 ? R.tipos[2] : i % 5 === 0 ? R.tipos[1] : R.tipos[0];
-          await c.query("UPDATE manillas SET est='Activa', cli=$2, tipo=$3 WHERE cod=$1", [cod, i < nombres.length ? nombres[i] : '', tipo]);
+          const [tipo, , rest, cred] = i % 7 === 0 ? R.tipos[2] : i % 5 === 0 ? R.tipos[1] : R.tipos[0];
+          await c.query("UPDATE manillas SET est='Activa', cli=$3, tipo=$4 WHERE evento_id = $1 AND cod = $2", [E, cod, i < nombres.length ? nombres[i] : '', tipo]);
           let t = N.ini + Math.floor(rnd() * N.dur * 0.6);
-          let saldo = 0;
+          let saldo = 0, cortesia = 0;
+          if (cred) { cortesia = cred * 100; saldo += cortesia; await ins('t,tipo,cod,monto,cort,punto,op,motivo', [new Date(t - 60000), 'Crédito', cod, cortesia, cortesia, 'Caja', 'Caja 1', `Crédito incluido (${tipo})`]); movs++; }
           const recargar = async () => {
             const carga = pick(R.recargas) * 100, met = pick([R.metodos[0], ...R.metodos]);
             saldo += carga; if (/efectivo/i.test(met)) efectivo += carga;
-            await ins('t,tipo,cod,monto,punto,op,met,turno_id,evento_id', [new Date(t), 'Recarga', cod, carga, 'Caja', 'Caja 1', met, turno, ev]); movs++;
+            await ins('t,tipo,cod,monto,punto,op,met,turno_id', [new Date(t), 'Recarga', cod, carga, 'Caja', 'Caja 1', met, turno]); movs++;
           };
           await recargar();
           const nCobros = 2 + Math.floor(rnd() * 4);
@@ -1031,34 +1802,33 @@ function crearApp(pool) {
             t = t2;
             if (monto > saldo) { if (q === 2) await recargar(); else continue; } // a veces vuelve a caja a recargar
             if (monto > saldo) continue;
-            saldo -= monto;
-            const id = (await ins('t,tipo,cod,monto,punto,op,detalle,evento_id', [new Date(t), 'Cobro', cod, -monto, p, 'Punto 1', JSON.stringify([{ id: it.id, nombre: it.nombre, cant, precio: it.precio / 100 }]), ev])).rows[0].id;
-            cobros.push({ id, cod, monto, p, t, it, cant });
-            vendidos[it.id] = (vendidos[it.id] || 0) + cant;
+            const cort = Math.min(cortesia, monto);
+            saldo -= monto; cortesia -= cort;
+            const id = (await ins('t,tipo,cod,monto,cort,punto,op,detalle', [new Date(t), 'Cobro', cod, -monto, -cort, p, 'Punto 1', JSON.stringify([{ id: it.id, nombre: it.nombre, cant, precio: it.precio / 100 }])])).rows[0].id;
+            cobros.push({ id, cod, monto, cort, p, t, it, cant, j });
             movs++;
           }
-          // En las noches cerradas, uno de cada cuatro devuelve su saldo y la manilla queda libre.
+          // En las jornadas pasadas, uno de cada cuatro devuelve su saldo y la manilla queda libre.
           if (N.cerrada && j % 4 === 3) {
             t += 20 * 60000;
-            if (saldo > 0) { await ins('t,tipo,cod,monto,punto,op,turno_id,evento_id', [new Date(t), 'Devolución', cod, -saldo, 'Caja', 'Caja 1', turno, ev]); movs++; devuelto += saldo; }
-            await c.query("UPDATE manillas SET est='Disponible', cli='', tipo='', saldo=0 WHERE cod=$1", [cod]);
+            const propio = saldo - cortesia;
+            if (propio > 0) { await ins('t,tipo,cod,monto,punto,op,turno_id', [new Date(t), 'Devolución', cod, -propio, 'Caja', 'Caja 1', turno]); movs++; devuelto += propio; }
+            if (cortesia > 0) { await ins('t,tipo,cod,monto,cort,punto,op,motivo', [new Date(t), 'Vencimiento', cod, -cortesia, -cortesia, 'Caja', 'Caja 1', 'El crédito incluido no se devuelve en dinero']); movs++; }
+            await c.query("UPDATE manillas SET est='Disponible', cli='', tipo='', saldo=0, cortesia=0 WHERE evento_id = $1 AND cod = $2", [E, cod]);
             continue;
           }
-          await c.query('UPDATE manillas SET saldo=$2 WHERE cod=$1', [cod, saldo]);
+          await c.query('UPDATE manillas SET saldo=$3, cortesia=$4 WHERE evento_id = $1 AND cod = $2', [E, cod, saldo, cortesia]);
           activas++;
         }
-        // Una anulación por noche (monto mal cobrado), con su saldo de vuelta.
-        const a = cobros.find((x) => !(N.cerrada && cods.indexOf(x.cod) % 12 % 4 === 3));
+        // Una anulación por jornada (monto mal cobrado), con su saldo de vuelta.
+        const a = cobros.find((x) => !(N.cerrada && x.j % 4 === 3));
         if (a) {
-          await ins('t,tipo,cod,monto,punto,op,anula,motivo,evento_id', [new Date(a.t + 3 * 60000), 'Anulación', a.cod, a.monto, a.p, 'Supervisor', a.id, 'Producto cobrado dos veces', ev]); movs++;
-          await c.query('UPDATE manillas SET saldo = saldo + $2 WHERE cod=$1', [a.cod, a.monto]);
-          vendidos[a.it.id] -= a.cant;
+          await ins('t,tipo,cod,monto,cort,punto,op,anula,motivo', [new Date(a.t + 3 * 60000), 'Anulación', a.cod, a.monto, a.cort, a.p, 'Supervisor', a.id, 'Producto cobrado dos veces']); movs++;
+          await c.query('UPDATE manillas SET saldo = saldo + $3, cortesia = cortesia + $4 WHERE evento_id = $1 AND cod = $2', [E, a.cod, a.monto, a.cort]);
         }
-        // Cierre de turno: la segunda noche faltó efectivo para que se vea la diferencia.
-        if (N.cerrada) {
-          const esperado = 50000 + efectivo - devuelto;
-          await c.query('UPDATE turnos SET cerrado=$2, esperado=$3, declarado=$4 WHERE id=$1', [turno, new Date(N.ini + N.dur + 20 * 60000), esperado, esperado - N.falta]);
-        }
+        // Cierre de turno: la segunda jornada faltó efectivo para que se vea la diferencia.
+        const esperado = 50000 + efectivo - devuelto;
+        await c.query('UPDATE turnos SET esperado=$2, declarado=$3 WHERE id=$1', [turno, esperado, esperado - N.falta]);
       }
       // Stock: casi todo con control; uno bajo, uno agotado y algunos sin control.
       const todos = Object.values(prod).flat();
@@ -1066,9 +1836,8 @@ function crearApp(pool) {
         const stock = n === 0 ? 3 : n === todos.length - 1 ? 0 : n % 4 === 2 ? null : 24 + Math.floor(rnd() * 60);
         await c.query('UPDATE productos SET stock=$2 WHERE id=$1', [x.id, stock]);
       }
-      void vendidos;
-      await auditar(req.u.nombre, 'Cargó datos de demostración', `${R.nombre}: ${cods.length} manillas, ${eventos} eventos, ${movs} movimientos`, c);
-      return { rubro: R.nombre, manillas: cods.length, activas, movimientos: movs, puntos: Object.keys(R.puntos).length, eventos };
+      await aud(req, 'Cargó datos de demostración', `${R.nombre}: ${cods.length} manillas, ${noches.length} jornadas, ${movs} movimientos`, c);
+      return { rubro: R.nombre, manillas: cods.length, activas, movimientos: movs, puntos: Object.keys(R.puntos).length, jornadas: noches.length };
     });
     res.status(201).json(r);
   }));
@@ -1090,7 +1859,7 @@ function crearApp(pool) {
   app.use('/api', (_req, res) => res.status(404).json({ error: 'Ruta no encontrada.' }));
   // eslint-disable-next-line no-unused-vars
   app.use((err, _req, res, _next) => {
-    if (err instanceof Fallo) return res.status(err.status).json({ error: err.message });
+    if (err instanceof Fallo) return res.status(err.status).json({ error: err.message, ...(err.extra || {}) });
     if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Datos mal formados.' });
     if (err.code === '23514') return res.status(409).json({ error: 'Operación no válida para el saldo.' });
     console.error(err);

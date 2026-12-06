@@ -4,7 +4,7 @@ import { post } from '../api.js';
 import { useApp } from '../store.jsx';
 import { Head, Vacio } from '../ui.jsx';
 import { useComprobante } from '../modales.jsx';
-import { STOCK_BAJO, fmtNum, norm, r2, uid } from '../util.js';
+import { STOCK_BAJO, fmtNum, misPuntos, norm, r2, uid } from '../util.js';
 
 const PUEDE_QR = typeof window !== 'undefined' && 'BarcodeDetector' in window && !!navigator.mediaDevices?.getUserMedia;
 const codigoDeQR = (txt) => { try { const c = new URL(txt).searchParams.get('c'); if (c) return norm(c); } catch { /* texto simple */ } return norm(txt); };
@@ -25,7 +25,8 @@ export default function Cobro() {
   const video = useRef(null);
   const qrRef = useRef({ stream: null, timer: null });
 
-  const pt = D.puntos.includes(punto) ? punto : D.puntos[0] || '';
+  const P = misPuntos(D, yo, 'venta');
+  const pt = P.includes(punto) ? punto : P[0] || '';
   const lista = D.productos.filter((x) => x.punto === pt);
   const conProd = lista.length > 0 && !libre;
   const total = conProd ? r2(Object.entries(items).reduce((a, [id, n]) => a + (lista.find((x) => x.id === +id)?.precio || 0) * n, 0)) : +monto || 0;
@@ -53,6 +54,7 @@ export default function Cobro() {
       const r = await post('cobros', body);
       setRes({ ok: true, r });
       toast(`Pago aprobado · ${money(r.antes - r.saldo)} en ${pt}`);
+      if (r.stockBajo?.length) setTimeout(() => toast('Stock bajo: ' + r.stockBajo.map((x) => `${x.nombre} (quedan ${x.stock})`).join(', '), true), 1200);
       if (navigator.vibrate) navigator.vibrate(60);
     } catch (e) { setRes({ ok: false, error: e.message, red: !!e.red, cod: k }); }
     setPaso(2); setBusy(false);
@@ -74,7 +76,7 @@ export default function Cobro() {
     } catch { pararQR(); toast('No se pudo usar la cámara. Escribe el código.', true); }
   };
 
-  if (!D.puntos.length) return <><Head titulo="Cobro" /><div className="panel"><Vacio titulo="No hay puntos de consumo" texto="Un administrador debe crearlos en Configuración." /></div></>;
+  if (!P.length) return <><Head titulo="Cobro" /><div className="panel"><Vacio titulo="No tienes puntos de venta abiertos" texto={D.puntos.length ? 'Tus puntos están cerrados o no estás asignado a ninguno. Pide al administrador que lo revise en Configuración → Puntos.' : 'Un administrador debe crearlos en Configuración.'} /></div></>;
 
   const top = <div className="pos-top"><span>{yo.nombre}</span><b>{pt}</b></div>;
   const monto$ = <div className="amount"><small>{D.moneda}</small>{fmtNum(total)}</div>;
@@ -89,14 +91,14 @@ export default function Cobro() {
             {paso === 0 && <>
               <div><label htmlFor="pp">Punto de venta</label>
                 <select id="pp" value={pt} onChange={(e) => { setPunto(e.target.value); setItems({}); setMonto(''); }}>
-                  {D.puntos.map((p) => <option key={p}>{p}</option>)}
+                  {P.map((p) => <option key={p}>{p}</option>)}
                 </select></div>
               {conProd && <div className="prods">
                 {lista.map((x) => (
                   <button key={x.id} type="button" className={items[x.id] ? 'on' : ''} disabled={x.stock != null && (items[x.id] || 0) >= x.stock}
                     onClick={() => setItems((it) => ({ ...it, [x.id]: (it[x.id] || 0) + 1 }))}>
                     {x.nombre}{x.restringido && <span className="tag-r" title="Restringido">R</span>}<small>{money(x.precio)}</small>
-                    {x.stock != null && <small className={'stk' + (x.stock === 0 ? ' agotado' : x.stock <= STOCK_BAJO ? ' bajo' : '')}>{x.stock === 0 ? 'Agotado' : 'Quedan ' + x.stock}</small>}
+                    {x.stock != null && <small className={'stk' + (x.stock === 0 ? ' agotado' : x.stock <= (x.stockMin ?? STOCK_BAJO) ? ' bajo' : '')}>{x.stock === 0 ? 'Agotado' : 'Quedan ' + x.stock}</small>}
                     {items[x.id] > 0 && <span className="q">{items[x.id]}</span>}
                   </button>
                 ))}

@@ -8,7 +8,7 @@ import { STOCK_BAJO, r2 } from '../util.js';
 export default function Inicio() {
   const { D, yo, money } = useApp();
   const M = Object.values(D.manillas);
-  const R = D.resumen || { rec: 0, cob: 0, dev: 0, saldo: 0, n: 0, porPunto: [], horas: Array(24).fill(0), nCobros24: 0, total24: 0, top: [] };
+  const R = D.resumen || { rec: 0, cob: 0, dev: 0, aju: 0, cre: 0, ven: 0, cortesia: 0, saldo: 0, n: 0, porPunto: [], horas: Array(24).fill(0), nCobros24: 0, total24: 0, top: [] };
   const pasos = [
     ['Crea tus puntos de consumo', 'Dónde se va a cobrar.', D.puntos.length > 0, 'config'],
     ['Agrega métodos de recarga', 'Efectivo, QR, tarjeta…', D.metodos.length > 0, 'config'],
@@ -22,13 +22,13 @@ export default function Inicio() {
 
   const pp = [...R.porPunto].sort((a, b) => b.total - a.total);
   const mx = Math.max(1, ...pp.map((x) => x.total));
-  const dif = r2(R.rec - R.cob - R.dev - R.saldo);
+  const dif = r2(R.rec + (R.cre || 0) + (R.aju || 0) - R.cob - R.dev - (R.ven || 0) - R.saldo);
   const H = R.horas, n24 = R.nCobros24;
   const pico = H.indexOf(Math.max(...H));
   const act = H.map((v, i) => (v > 0 ? i : -1)).filter((i) => i >= 0);
   const desde = act.length ? Math.max(0, Math.min(...act) - 1) : 8, hasta = act.length ? Math.min(23, Math.max(...act) + 1) : 20;
   const mh = Math.max(1, ...H);
-  const bajos = D.productos.filter((x) => x.stock != null && x.stock <= STOCK_BAJO).sort((a, b) => a.stock - b.stock);
+  const bajos = D.productos.filter((x) => x.stock != null && x.stock <= (x.stockMin ?? STOCK_BAJO)).sort((a, b) => a.stock - b.stock);
 
   return (
     <>
@@ -104,12 +104,15 @@ export default function Inicio() {
             </div>
           ) : <Vacio titulo="Sin ventas todavía" texto="Aparecerán aquí cuando se cobre en un punto." />}
         </Panel>
-        <Panel titulo="Control de caja" icono={Scale} sub="El dinero recibido debe cuadrar con lo consumido, devuelto y el saldo pendiente.">
+        <Panel titulo="Control de caja" icono={Scale} sub="Lo recargado, el crédito incluido y los ajustes deben cuadrar con lo consumido, devuelto, vencido y el saldo pendiente.">
           <table><tbody>
             <tr><td>Recargas recibidas</td><td className="num">{money(R.rec)}</td></tr>
             <tr><td>Consumos realizados (menos anulaciones)</td><td className="num">{money(R.cob)}</td></tr>
+            {R.cre > 0 && <tr><td>Crédito incluido entregado</td><td className="num">{money(R.cre)}</td></tr>}
+            {R.aju !== 0 && <tr><td>Ajustes de saldo (neto)</td><td className="num">{money(R.aju)}</td></tr>}
             <tr><td>Saldo devuelto</td><td className="num">{money(R.dev)}</td></tr>
-            <tr><td>Saldo pendiente en manillas</td><td className="num">{money(R.saldo)}</td></tr>
+            {R.ven > 0 && <tr><td>Saldo vencido</td><td className="num">{money(R.ven)}</td></tr>}
+            <tr><td>Saldo pendiente en manillas{R.cortesia > 0 ? ` (${money(R.cortesia)} es crédito incluido)` : ''}</td><td className="num">{money(R.saldo)}</td></tr>
             <tr><td><strong>Diferencia</strong></td><td className="num"><span className={'pill ' + (dif === 0 ? 'ok' : 'bad')}>{dif === 0 ? 'Cuadra · ' : ''}{money(dif)}</span></td></tr>
           </tbody></table>
         </Panel>

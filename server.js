@@ -32,7 +32,7 @@ const PORT = Number(process.env.PORT) || 3000;
     if (rows[0]) console.log('Aviso: el administrador no tiene contraseña. Define la variable ADMIN_PASSWORD y reinicia.');
   }
 
-  crearApp(pool).listen(PORT, () => console.log(`Sistema cashless escuchando en el puerto ${PORT}`));
+  crearApp(pool, { tareas: true, ipass: { url: process.env.IPASS_URL, secreto: process.env.IPASS_SECRET } }).listen(PORT, () => console.log(`Sistema cashless escuchando en el puerto ${PORT}`));
 })().catch((e) => {
   console.error('No se pudo iniciar:', e.message);
   process.exit(1);

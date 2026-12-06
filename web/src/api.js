@@ -1,6 +1,9 @@
 // Conexión con el servidor. Toda la información vive en el servidor (/api).
 let alExpirar = () => {};
 export const onSesionExpirada = (fn) => { alExpirar = fn; };
+let alElegir = () => {};
+// El servidor pide elegir evento (p. ej. se quitó el acceso al evento en uso).
+export const onElegirEvento = (fn) => { alElegir = fn; };
 
 export async function api(method, path, body) {
   let r;
@@ -25,6 +28,7 @@ export async function api(method, path, body) {
   if (!r.ok) {
     const e = new Error(j.error || `Error del servidor (${r.status}).`);
     e.status = r.status;
+    if (j.elegirEvento) { e.elegirEvento = true; alElegir(); }
     throw e;
   }
   return j;

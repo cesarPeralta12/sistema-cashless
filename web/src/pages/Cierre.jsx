@@ -13,6 +13,7 @@ export default function Cierre() {
   const [k, setK] = useState('');
   const [m, setM] = useState(null);
   const man = k ? D.manillas[k] : null;
+  const propio = man ? Math.round((man.saldo - (man.cortesia || 0)) * 100) / 100 : 0;
 
   const hacer = async (a) => {
     setM(null);
@@ -46,10 +47,11 @@ export default function Cierre() {
                   <tr><td>Tipo</td><td className="num">{man.tipo || '—'}</td></tr>
                   <tr><td>Estado</td><td className="num"><Estado e={man.est} /></td></tr>
                   <tr><td><strong>Saldo restante</strong></td><td className="num"><strong style={{ fontSize: 18 }}>{money(man.saldo)}</strong></td></tr>
+                  {man.cortesia > 0 && <tr><td>De eso, crédito incluido (no se devuelve)</td><td className="num">{money(man.cortesia)}</td></tr>}
                 </tbody></table>
                 <div className="stack" style={{ gap: 8 }}>
-                  {D.pol.devolver && man.saldo > 0 && <button className="btn primary lg" onClick={() => hacer('devolver')}>Devolver {money(man.saldo)} y liberar</button>}
-                  {D.pol.devolver && man.saldo <= 0 && <button className="btn primary" onClick={() => hacer('devolver')}>Liberar manilla (sin saldo)</button>}
+                  {D.pol.devolver && propio > 0 && <button className="btn primary lg" onClick={() => hacer('devolver')}>Devolver {money(propio)} y liberar</button>}
+                  {D.pol.devolver && propio <= 0 && <button className="btn primary" onClick={() => hacer('devolver')}>Liberar manilla (sin saldo)</button>}
                   {D.pol.mantener && <button className="btn" onClick={() => hacer('mantener')}>Mantener saldo para otra visita</button>}
                   {D.pol.cerrar && <button className="btn danger" onClick={() => hacer('cerrar')}>Cerrar manilla</button>}
                   {!D.pol.devolver && !D.pol.mantener && !D.pol.cerrar && <span className="muted">No hay opciones habilitadas en Configuración.</span>}

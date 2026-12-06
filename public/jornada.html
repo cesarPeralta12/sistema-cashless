@@ -83,7 +83,7 @@ async function ver(){
   const neto=T.cobros;
   $("out").innerHTML=`<div class="hoja">
   <div class="cab"><div class="marca"><div class="lg">${m.logo?`<img alt="" src="${esc(m.logo)}">`:ICONO}</div><div><h1>${esc(m.nombre)}</h1><small>${esc(m.lema||"")}</small></div></div>
-    <div class="der"><b>Cierre de jornada</b><span class="muted">${esc(dia)}</span></div></div>
+    <div class="der"><b>Cierre de jornada</b><span class="muted">${j.evento?esc(j.evento.nombre)+" · ":""}${esc(dia)}</span></div></div>
   <div class="kp">
     <div><span>Ventas (cobros netos)</span><b>${money(neto)}</b><em>${T.nCobros} cobros</em></div>
     <div><span>Recargas recibidas</span><b>${money(T.recargas)}</b><em>${T.nRecargas} recargas</em></div>
@@ -102,6 +102,9 @@ async function ver(){
     <div><span>Ventas cobradas (ya descontadas las anulaciones)</span><span>${money(T.cobros)}</span></div>
     <div><span>Anulaciones (${T.nAnulaciones})</span><span>${money(T.anulaciones)}</span></div>
     <div><span>Saldo devuelto a clientes (${T.nDevoluciones})</span><span>${money(T.devoluciones)}</span></div>
+    ${T.nCreditos?`<div><span>Crédito incluido entregado (${T.nCreditos})</span><span>${money(T.creditos)}</span></div>`:""}
+    ${T.nAjustes?`<div><span>Ajustes de saldo, neto (${T.nAjustes})</span><span>${money(T.ajustes)}</span></div>`:""}
+    ${T.nVencimientos?`<div><span>Saldo vencido (${T.nVencimientos})</span><span>${money(T.vencimientos)}</span></div>`:""}
   </div>
   <h2>Turnos de caja</h2>
   ${j.turnos.length?`<table><thead><tr><th>Cajero</th><th>Apertura</th><th>Cierre</th><th class="n">Esperado</th><th class="n">Contado</th><th class="n">Diferencia</th></tr></thead><tbody>${j.turnos.map(t=>`<tr><td>${esc(t.usuario)}</td><td>${hora(t.abierto)}</td><td>${t.cerrado?hora(t.cerrado):"Abierto"}</td><td class="n">${t.esperado==null?"—":money(t.esperado)}</td><td class="n">${t.declarado==null?"—":money(t.declarado)}</td><td class="n">${t.diferencia==null?"—":`<span class="${t.diferencia===0?"ok":"bad"}">${t.diferencia===0?"Cuadra":t.diferencia>0?"Sobra "+money(t.diferencia):"Falta "+money(-t.diferencia)}</span>`}</td></tr>`).join("")}</tbody></table>`:`<div class="vac">No se abrieron turnos de caja este día.</div>`}
@@ -109,6 +112,7 @@ async function ver(){
   ${tabla(j.productos,"Producto","Sin ventas por producto este día.")}
   <h2>Anulaciones</h2>
   ${j.anulaciones.length?`<table><thead><tr><th>Hora</th><th>Manilla</th><th>Punto</th><th>Autorizó</th><th>Motivo</th><th class="n">Monto</th></tr></thead><tbody>${j.anulaciones.map(a=>`<tr><td>${hora(a.t)}</td><td>#${esc(a.cod)}</td><td>${esc(a.punto)}</td><td>${esc(a.op)}</td><td>${esc(a.motivo)}</td><td class="n">${money(a.monto)}</td></tr>`).join("")}</tbody></table>`:`<div class="vac">Sin anulaciones.</div>`}
+  ${j.ajustes&&j.ajustes.length?`<h2>Ajustes de saldo</h2><table><thead><tr><th>Hora</th><th>Manilla</th><th>Autorizó</th><th>Motivo</th><th class="n">Monto</th></tr></thead><tbody>${j.ajustes.map(a=>`<tr><td>${hora(a.t)}</td><td>#${esc(a.cod)}</td><td>${esc(a.op)}</td><td>${esc(a.motivo)}</td><td class="n">${a.monto<0?"− ":""}${money(Math.abs(a.monto))}</td></tr>`).join("")}</tbody></table>`:""}
   <div class="firmas"><div>Cajero(s)</div><div>Supervisor</div><div>Administración</div></div>
   <div class="pie"><span>Generado el ${new Date(j.generado).toLocaleString("es-BO")} · Zona horaria ${esc(j.zona)}</span><span>${esc(m.nombre)}</span></div>
   </div>`;

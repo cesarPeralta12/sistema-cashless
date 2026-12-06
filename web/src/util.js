@@ -13,10 +13,12 @@ export const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now() +
 // Qué perfiles ven cada pantalla (el servidor valida igual cada acción).
 export const PANTALLAS = [
   { ruta: 'inicio', titulo: 'Inicio', roles: ['admin', 'supervisor', 'contador'] },
+  { ruta: 'eventos', titulo: 'Eventos', roles: ['admin', 'supervisor'] },
   { ruta: 'manillas', titulo: 'Manillas', roles: ['admin', 'caja', 'supervisor'] },
   { ruta: 'recargas', titulo: 'Recargas', roles: ['admin', 'caja'] },
   { ruta: 'cobro', titulo: 'Cobro', roles: ['admin', 'punto'] },
   { ruta: 'cierre', titulo: 'Cierre de cuenta', roles: ['admin', 'caja', 'supervisor'] },
+  { ruta: 'monitor', titulo: 'Monitor', roles: ['admin', 'supervisor', 'contador'] },
   { ruta: 'reportes', titulo: 'Reportes', roles: ['admin', 'supervisor', 'contador'] },
   { ruta: 'config', titulo: 'Configuración', roles: ['admin'] },
 ];
@@ -33,7 +35,18 @@ export const PERM = [
   ['Cobrar en punto de consumo', ['admin', 'punto']],
   ['Cerrar cuentas y devolver saldo', ['admin', 'caja', 'supervisor']],
   ['Ver reportes y exportarlos', ['admin', 'supervisor', 'contador']],
+  ['Monitor en vivo y conciliación', ['admin', 'supervisor', 'contador']],
   ['Anular cobros (con motivo)', ['admin', 'supervisor']],
+  ['Ajustar saldo y dar crédito incluido (con motivo)', ['admin', 'supervisor']],
+  ['Crear y cerrar eventos', ['admin', 'supervisor']],
   ['Abrir y cerrar turno de caja', ['admin', 'caja']],
-  ['Configurar puntos, usuarios y políticas', ['admin']],
+  ['Configurar puntos, usuarios y políticas; importar operadores desde Excel', ['admin']],
+  ['Conexión con iPass y sincronizar eventos', ['admin']],
 ];
+
+// Puntos donde el usuario puede operar: del tipo pedido, abiertos y (si tiene puntos asignados) solo los suyos.
+export function misPuntos(D, yo, tipo) {
+  const info = D.puntosInfo || [];
+  const asignados = info.filter((p) => p.operadores?.includes(yo.id)).map((p) => p.nombre);
+  return info.filter((p) => p.tipo === tipo && p.abierto && (yo.rol === 'admin' || !asignados.length || asignados.includes(p.nombre))).map((p) => p.nombre);
+}

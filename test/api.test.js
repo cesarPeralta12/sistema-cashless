@@ -5,14 +5,36 @@ const assert = require('node:assert');
 const { crearPool, prepararBase } = require('../db');
 const { crearApp } = require('../app');
 const { hashClave } = require('../auth');
+const http = require('node:http');
+const crypto = require('node:crypto');
 
 let pool, server, base;
+// iPass simulado: lista de eventos con cashless y validación de entradas (docs/integracion-ipass.md).
+const SECRETO = 'clave-integracion-prueba';
+const ipass = { eventos: [], entradas: {} };
+const ipassSrv = http.createServer((req, res) => {
+  const u = new URL(req.url, 'http://x');
+  const send = (st, b) => { res.writeHead(st, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(b)); };
+  if (req.headers.authorization !== 'Bearer ' + SECRETO) return send(401, { error: 'clave' });
+  if (u.pathname === '/api/integracion/cashless/eventos') return send(200, { eventos: ipass.eventos });
+  const m = u.pathname.match(/^\/api\/integracion\/cashless\/entradas\/(.+)$/);
+  if (m) {
+    const e = ipass.entradas[decodeURIComponent(m[1])];
+    if (!e) return send(404, { valida: false, motivo: 'No existe' });
+    if (e.evento !== u.searchParams.get('evento')) return send(200, { valida: false, motivo: 'Otro evento' });
+    return send(200, { valida: true, codigo: e.codigo, titular: e.titular, tipoEntrada: e.tipo, funcion: null });
+  }
+  send(404, {});
+});
 const cookies = {};
 before(async () => {
   pool = crearPool(process.env.DATABASE_URL);
-  await pool.query('DROP TABLE IF EXISTS auditoria, productos, eventos, sesiones, turnos, movimientos, manillas, puntos, tipos, metodos, usuarios, config CASCADE');
+  await pool.query('DROP TABLE IF EXISTS puntos_usuarios, usuarios_eventos, auditoria, productos, eventos, sesiones, turnos, movimientos, manillas, puntos, tipos, metodos, usuarios, config CASCADE');
   await prepararBase(pool);
-  server = crearApp(pool).listen(0);
+  await new Promise((r) => ipassSrv.listen(0, r));
+  const app = crearApp(pool, { ipass: { url: `http://127.0.0.1:${ipassSrv.address().port}`, secreto: SECRETO } });
+  server = app.listen(0);
+  server.vencer = app.vencerPorFecha;
   base = `http://127.0.0.1:${server.address().port}/api/`;
   // Claves de prueba: admin con contraseña; el resto se asigna desde la API.
   await pool.query("UPDATE usuarios SET clave_hash = $1 WHERE id = 'u1'", [hashClave('admin-prueba-123')]);
@@ -23,7 +45,7 @@ before(async () => {
     cookies[id] = await login(id, clave);
   }
 });
-after(async () => { server.close(); await pool.end(); });
+after(async () => { server.close(); ipassSrv.close(); await pool.end(); });
 
 async function login(id, clave) {
   const r = await fetch(base + 'login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ usuario: id, clave }) });
@@ -211,10 +233,9 @@ test('datos de demostración solo en un sistema vacío', async () => {
   const saldo = Object.values(body.manillas).reduce((a, m) => a + m.saldo, 0);
   const neto = body.movs.reduce((x, m) => x + (m.tipo === 'Traspaso' ? 0 : m.monto), 0);
   assert.equal(Math.round((neto - saldo) * 100), 0);
-  assert.ok(body.evento); // deja un evento abierto
-  assert.equal((await api('GET', 'eventos')).body.length, 3);
+  assert.ok(body.evento); // la demo se carga en el evento en uso
+  assert.equal((await api('GET', 'eventos')).body.length, 1);
   assert.equal((await api('POST', 'demo')).status, 409);
-  await api('POST', 'eventos/cerrar');
 });
 
 test('editar producto, renombrar punto, editar usuario, ficha y auditoría', async () => {
@@ -329,7 +350,6 @@ test('demo por rubro: hotel con sus puntos y reglas', async () => {
   const restr = new Set(body.productos.filter((p) => p.restringido).map((p) => p.id));
   const ninos = new Set(Object.values(body.manillas).filter((m) => m.tipo === 'Niño').map((m) => m.cod));
   assert.ok(!body.movs.some((m) => ninos.has(m.cod) && (m.detalle || []).some((d) => restr.has(d.id))));
-  await api('POST', 'eventos/cerrar');
 });
 
 test('renombrar un tipo de cliente conserva los límites de sus manillas', async () => {
@@ -346,11 +366,12 @@ test('renombrar un tipo de cliente conserva los límites de sus manillas', async
 });
 
 test('totales e informes cuentan todos los movimientos, no solo los últimos 2.000', async () => {
-  await pool.query("INSERT INTO movimientos (tipo,cod,monto,punto,op,met) SELECT 'Recarga','000950',100,'Caja','Caja 1','Efectivo' FROM generate_series(1,2500)");
-  await pool.query("UPDATE manillas SET saldo = saldo + 250000 WHERE cod = '000950'");
+  const ev = (await pool.query("SELECT evento_id FROM manillas WHERE cod = '000950'")).rows[0].evento_id;
+  await pool.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,punto,op,met) SELECT $1,'Recarga','000950',100,'Caja','Caja 1','Efectivo' FROM generate_series(1,2500)", [ev]);
+  await pool.query("UPDATE manillas SET saldo = saldo + 250000 WHERE evento_id = $1 AND cod = '000950'", [ev]);
   const { body } = await api('GET', 'estado');
   const R = body.resumen;
-  assert.equal(Math.round((R.rec - R.cob - R.dev - R.saldo) * 100), 0, 'la caja debe cuadrar');
+  assert.equal(Math.round((R.rec - R.cob - R.dev + R.aju + R.cre - R.ven - R.saldo) * 100), 0, 'la caja debe cuadrar');
   assert.ok(R.n > 2500);
   const m = await api('GET', 'movimientos?tipo=Recarga');
   assert.ok(m.body.total > 2500);
@@ -401,27 +422,79 @@ test('el perfil Punto de consumo no recibe clientes ni movimientos ajenos', asyn
   assert.equal((await api('POST', 'cobros', { cod: '950', punto: 'Kiosco', monto: 1 }, 'u4')).status, 201);
 });
 
-test('eventos: los movimientos quedan asociados al evento abierto', async () => {
-  assert.equal((await api('POST', 'eventos', { nombre: 'Noche 1' }, 'u3')).status, 403); // caja no abre eventos
-  assert.equal((await api('POST', 'eventos', { nombre: 'Noche 1' }, 'u2')).status, 201);
-  assert.equal((await api('POST', 'eventos', { nombre: 'Otra' })).status, 409); // uno a la vez
+test('eventos independientes: cada evento con sus manillas, puntos, saldos y reportes', async () => {
+  const inicial = (await api('GET', 'sesion')).body.evento;
+  assert.ok(inicial);
+  assert.equal((await api('POST', 'eventos', { nombre: 'Noche 1' }, 'u3')).status, 403); // caja no crea eventos
+  const n1 = await api('POST', 'eventos', { nombre: 'Noche 1', lugar: 'Sucre', copiarDe: inicial.id }, 'u2');
+  assert.equal(n1.status, 201);
+  assert.equal(n1.body.lugar, 'Sucre');
+  // varios eventos abiertos a la vez
+  const otro = await api('POST', 'eventos', { nombre: 'Otra' });
+  assert.equal(otro.status, 201);
+  // el supervisor quedó trabajando en Noche 1; el administrador elige
+  assert.equal((await api('GET', 'sesion', null, 'u2')).body.evento.nombre, 'Noche 1');
+  assert.equal((await api('POST', 'sesion/evento', { id: n1.body.id })).status, 200);
+  // la configuración se copió (puntos y métodos), sin manillas ni movimientos
+  let est = (await api('GET', 'estado')).body;
+  assert.ok(est.puntos.includes('Kiosco'));
+  assert.ok(est.metodos.includes('Efectivo'));
+  assert.deepEqual(est.manillas, {});
+  assert.equal(est.movs.length, 0);
+  // el mismo código de manilla existe en los dos eventos, con saldos separados
   await api('POST', 'puntos', { nombre: 'Barra Ev' });
-  await api('POST', 'manillas/registrar', { desde: 970, cantidad: 1 });
-  await api('POST', 'manillas/970/activar', {});
-  await api('POST', 'recargas', { cod: '970', monto: 40, metodo: 'Efectivo' });
-  await api('POST', 'cobros', { cod: '970', punto: 'Barra Ev', monto: 15 });
-  const est = await api('GET', 'estado');
-  assert.equal(est.body.evento.nombre, 'Noche 1');
-  assert.equal((await api('POST', 'eventos/cerrar')).status, 200);
-  await api('POST', 'cobros', { cod: '970', punto: 'Barra Ev', monto: 5 }); // fuera del evento
+  await api('POST', 'manillas/registrar', { desde: 1, cantidad: 1 });
+  await api('POST', 'manillas/1/activar', { cli: 'Rosa' });
+  await api('POST', 'recargas', { cod: '1', monto: 40, metodo: 'Efectivo' });
+  await api('POST', 'cobros', { cod: '1', punto: 'Barra Ev', monto: 15 });
+  assert.equal((await api('GET', 'manillas/1')).body.saldo, 25);
+  await api('POST', 'sesion/evento', { id: inicial.id });
+  const enInicial = await api('GET', 'manillas/1');
+  assert.notEqual(enInicial.body.cli, 'Rosa');
+  // el punto de Noche 1 no existe en el evento inicial
+  assert.equal((await api('POST', 'cobros', { cod: '950', punto: 'Barra Ev', monto: 1 })).status, 400);
+  // reportes por evento
   const L = (await api('GET', 'eventos')).body;
   const ev = L.find((e) => e.nombre === 'Noche 1');
-  assert.ok(ev.fin);
   assert.equal(ev.rec, 40);
   assert.equal(ev.ventas, 15);
+  assert.equal(ev.saldo, 25);
   assert.equal(ev.nCobros, 1);
-  const mv = (await api('GET', 'movimientos?evento=' + ev.id)).body;
-  assert.equal(mv.total, 2);
+  // cerrar el evento: ya no acepta operaciones
+  assert.equal((await api('POST', `eventos/${n1.body.id}/cerrar`, {}, 'u2')).status, 200);
+  await api('POST', 'sesion/evento', { id: n1.body.id });
+  const cerrado = await api('POST', 'cobros', { cod: '1', punto: 'Barra Ev', monto: 5 });
+  assert.equal(cerrado.status, 409);
+  assert.match(cerrado.body.error, /cerrado/);
+  assert.equal((await api('GET', 'movimientos')).body.total, 2);
+  await api('POST', 'sesion/evento', { id: inicial.id });
+});
+
+test('operadores asignados: cada uno solo entra a sus eventos', async () => {
+  const A = (await api('GET', 'sesion')).body.evento;
+  const B = (await api('POST', 'eventos', { nombre: 'Solo admin' })).body;
+  await api('POST', 'sesion/evento', { id: A.id });
+  // u4 (Punto) solo tiene el evento inicial: no ve ni puede elegir el otro
+  const s4 = (await api('GET', 'sesion', null, 'u4')).body;
+  assert.ok(s4.eventos.every((e) => e.id !== B.id));
+  assert.equal((await api('POST', 'sesion/evento', { id: B.id }, 'u4')).status, 403);
+  // se le asigna y ya puede entrar
+  assert.equal((await api('PUT', `eventos/${B.id}/usuarios`, { ids: ['u4'] })).status, 200);
+  assert.equal((await api('POST', 'sesion/evento', { id: B.id }, 'u4')).status, 200);
+  assert.equal((await api('GET', 'sesion', null, 'u4')).body.evento.id, B.id);
+  // se le quita: su sesión pierde ese evento
+  await api('PUT', `eventos/${B.id}/usuarios`, { ids: [] });
+  assert.equal((await api('GET', 'sesion', null, 'u4')).body.evento?.id ?? null, A.id); // vuelve al único que tiene
+  assert.equal((await api('GET', `eventos/${B.id}/usuarios`)).body.includes('u1'), true); // el administrador siempre
+  // sin evento elegido (dos abiertos, ninguno elegido) se pide elegir
+  await api('PUT', `eventos/${B.id}/usuarios`, { ids: ['u2'] });
+  await pool.query('UPDATE sesiones SET evento_id = NULL');
+  const r = await api('GET', 'movimientos', null, 'u2');
+  assert.equal(r.status, 409);
+  assert.equal(r.body.elegirEvento, true);
+  await api('POST', 'sesion/evento', { id: A.id }, 'u2');
+  await api('POST', 'sesion/evento', { id: A.id });
+  await api('POST', `eventos/${B.id}/cerrar`);
 });
 
 test('stock: se descuenta al cobrar, bloquea al agotarse y vuelve al anular', async () => {
@@ -508,4 +581,377 @@ test('chip NFC: vincular, leer y no repetir', async () => {
   assert.equal((await api('POST', 'manillas/1301/chip', { uid: '04A1B2C3D4E5F6' })).status, 409);
   assert.equal((await api('GET', 'chip/0011223344', null, 'u4')).status, 404);
   assert.equal((await api('POST', 'manillas/1301/chip', { uid: '0011223344' }, 'u4')).status, 403);
+});
+
+// ---------- Bloques 2 y 3: monedero, ajustes, créditos incluidos y vencimientos ----------
+// Evento de prueba propio, con su punto, método y manillas.
+async function eventoDePrueba(nombre, extra = {}) {
+  const ev = (await api('POST', 'eventos', { nombre, ...extra })).body;
+  await api('POST', 'puntos', { nombre: 'Barra' });
+  await api('POST', 'metodos', { nombre: 'Efectivo' });
+  await api('POST', 'manillas/registrar', { desde: 1, cantidad: 10 });
+  return ev;
+}
+// El libro cuadra: por manilla, la suma de movimientos es el saldo y la suma de crédito es la cortesía.
+async function libroCuadra() {
+  const { rows } = await pool.query(`SELECT m.evento_id, m.cod, m.saldo, m.cortesia, COALESCE(SUM(v.monto),0) AS s, COALESCE(SUM(v.cort),0) AS c
+    FROM manillas m LEFT JOIN movimientos v ON v.evento_id = m.evento_id AND v.cod = m.cod GROUP BY 1,2,3,4
+    HAVING m.saldo <> COALESCE(SUM(v.monto),0) OR m.cortesia <> COALESCE(SUM(v.cort),0)`);
+  assert.deepEqual(rows, [], 'manillas que no cuadran');
+}
+
+test('monedero: titular con documento y teléfono, moneda del evento, reasignar y desbloquear', async () => {
+  const ev = await eventoDePrueba('Monedero', { moneda: 'USD' });
+  assert.equal(ev.moneda, 'USD');
+  assert.equal((await api('POST', 'manillas/1/activar', { cli: 'Ana Pérez', doc: '1234567 LP', tel: '70000001' })).status, 200);
+  let f = (await api('GET', 'manillas/1')).body;
+  assert.equal(f.doc, '1234567 LP');
+  assert.equal(f.tel, '70000001');
+  assert.equal(f.moneda, 'USD');
+  assert.equal((await api('GET', 'estado')).body.moneda, 'USD');
+  await api('POST', 'recargas', { cod: '1', monto: 30, metodo: 'Efectivo' });
+  // reasignar: requiere motivo y nombre; conserva el saldo y deja constancia
+  assert.equal((await api('POST', 'manillas/1/reasignar', { cli: 'Beto' })).status, 400);
+  const r = await api('POST', 'manillas/1/reasignar', { cli: 'Beto Rojas', doc: '999', motivo: 'Se la regaló a su hermano' });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.anterior, 'Ana Pérez');
+  f = (await api('GET', 'manillas/1')).body;
+  assert.equal(f.cli, 'Beto Rojas');
+  assert.equal(f.saldo, 30);
+  const aud = (await api('GET', 'auditoria')).body;
+  assert.ok(aud.some((a) => a.accion === 'Reasignó manilla' && /Ana Pérez/.test(a.detalle) && /Beto Rojas/.test(a.detalle)));
+  // corregir datos del titular
+  assert.equal((await api('PUT', 'manillas/1/titular', { cli: 'Beto Rojas', doc: '999 CB', tel: '71111111' })).status, 200);
+  assert.equal((await api('GET', 'manillas/1')).body.tel, '71111111');
+  // bloquear y desbloquear (apareció): vuelve a cobrar con su saldo
+  await api('POST', 'manillas/1/bloquear', { motivo: 'perdida' });
+  assert.equal((await api('POST', 'cobros', { cod: '1', punto: 'Barra', monto: 5 })).status, 409);
+  assert.equal((await api('POST', 'manillas/1/desbloquear')).status, 200);
+  assert.equal((await api('POST', 'cobros', { cod: '1', punto: 'Barra', monto: 5 })).status, 201);
+  // reponer: la nueva conserva titular y saldo
+  await api('POST', 'manillas/1/bloquear');
+  const rp = await api('POST', 'manillas/1/reponer', { nueva: '2' });
+  assert.equal(rp.body.saldo, 25);
+  f = (await api('GET', 'manillas/2')).body;
+  assert.equal(f.cli, 'Beto Rojas');
+  assert.equal(f.doc, '999 CB');
+  await libroCuadra();
+});
+
+test('ajustes: solo con permiso, con motivo, sin dejar saldo negativo y auditados', async () => {
+  await eventoDePrueba('Ajustes');
+  await api('PUT', 'eventos/' + (await api('GET', 'sesion')).body.evento.id + '/usuarios', { ids: ['u2', 'u3', 'u4'] });
+  await api('POST', 'manillas/1/activar', {});
+  await api('POST', 'recargas', { cod: '1', monto: 50, metodo: 'Efectivo' });
+  const evId = (await api('GET', 'sesion')).body.evento.id;
+  for (const u of ['u2', 'u3', 'u4']) await api('POST', 'sesion/evento', { id: evId }, u);
+  // caja y punto no pueden ajustar
+  assert.equal((await api('POST', 'manillas/1/ajuste', { monto: 10, motivo: 'x' }, 'u3')).status, 403);
+  assert.equal((await api('POST', 'manillas/1/ajuste', { monto: 10, motivo: 'x' }, 'u4')).status, 403);
+  // sin motivo, no
+  assert.equal((await api('POST', 'manillas/1/ajuste', { monto: 10 }, 'u2')).status, 400);
+  // supervisor sí: suma y resta
+  const a = await api('POST', 'manillas/1/ajuste', { monto: 10, motivo: 'Recarga no registrada' }, 'u2');
+  assert.equal(a.status, 201);
+  assert.equal(a.body.saldo, 60);
+  assert.equal((await api('POST', 'manillas/1/ajuste', { monto: -100, motivo: 'error' }, 'u2')).status, 409);
+  const b = await api('POST', 'manillas/1/ajuste', { monto: -20.5, motivo: 'Cobro en efectivo por error' }, 'u2');
+  assert.equal(b.body.saldo, 39.5);
+  const mv = (await api('GET', 'movimientos?tipo=Ajuste')).body;
+  assert.equal(mv.total, 2);
+  assert.ok(mv.movs.every((m) => m.op === 'Supervisor' && m.motivo));
+  const aud = (await api('GET', 'auditoria')).body.filter((x) => x.accion === 'Ajustó saldo');
+  assert.equal(aud.length, 2);
+  assert.match(aud[0].detalle, /Cobro en efectivo por error/);
+  await libroCuadra();
+});
+
+test('crédito incluido: se acredita por tipo de cliente, se gasta primero y no se devuelve en dinero', async () => {
+  await eventoDePrueba('Créditos');
+  await api('POST', 'tipos', { nombre: 'VIP' });
+  await api('PUT', 'tipos/VIP/reglas', { credito: 50 });
+  // al activar como VIP recibe 50 de crédito incluido
+  const act = await api('POST', 'manillas/1/activar', { cli: 'Vip', tipo: 'VIP' });
+  assert.equal(act.body.saldo, 50);
+  assert.equal(act.body.cortesia, 50);
+  await api('POST', 'recargas', { cod: '1', monto: 100, metodo: 'Efectivo' });
+  // un cobro de 30 sale del crédito incluido
+  const c1 = await api('POST', 'cobros', { cod: '1', punto: 'Barra', monto: 30 });
+  assert.equal(c1.body.saldo, 120);
+  assert.equal(c1.body.cortesia, 20);
+  // anularlo devuelve también el crédito incluido
+  await api('POST', `movimientos/${c1.body.id}/anular`, { motivo: 'prueba' });
+  let f = (await api('GET', 'manillas/1')).body;
+  assert.equal(f.saldo, 150);
+  assert.equal(f.cortesia, 50);
+  // crédito manual con permiso y motivo
+  assert.equal((await api('POST', 'manillas/1/credito', { monto: 10, motivo: 'Cortesía de la organización' }, 'u3')).status, 403);
+  assert.equal((await api('POST', 'manillas/1/credito', { monto: 10, motivo: 'Cortesía de la organización' })).status, 201);
+  await api('POST', 'cobros', { cod: '1', punto: 'Barra', monto: 70 }); // 60 de crédito + 10 propio
+  f = (await api('GET', 'manillas/1')).body;
+  assert.equal(f.saldo, 90);
+  assert.equal(f.cortesia, 0);
+  // devolución: solo el saldo propio vuelve en dinero
+  await api('POST', 'manillas/2/activar', { tipo: 'VIP' });
+  await api('POST', 'recargas', { cod: '2', monto: 20, metodo: 'Efectivo' });
+  const d = await api('POST', 'cierre/2', { accion: 'devolver' });
+  assert.equal(d.body.devuelto, 20);
+  assert.equal(d.body.cortesiaVencida, 50);
+  const mv = (await api('GET', 'movimientos?cod=2')).body.movs.map((m) => m.tipo).sort();
+  assert.deepEqual(mv, ['Crédito', 'Devolución', 'Recarga', 'Vencimiento']);
+  await libroCuadra();
+});
+
+test('vencimiento: al cerrar el evento y por fecha, el saldo vencido queda como movimiento', async () => {
+  // vence todo al cerrar
+  const e1 = await eventoDePrueba('Vence todo');
+  await api('PUT', `eventos/${e1.id}`, { vence: 'todo' });
+  await api('POST', 'manillas/1/activar', {});
+  await api('POST', 'recargas', { cod: '1', monto: 40, metodo: 'Efectivo' });
+  await api('POST', 'manillas/2/activar', {});
+  await api('POST', 'recargas', { cod: '2', monto: 15, metodo: 'Efectivo' });
+  const c = await api('POST', `eventos/${e1.id}/cerrar`);
+  assert.deepEqual(c.body.vencido, { n: 2, total: 55 });
+  assert.equal((await api('GET', 'manillas/1')).body.saldo, 0);
+  assert.equal((await api('GET', 'movimientos?tipo=Vencimiento')).body.total, 2);
+  await libroCuadra();
+  // solo el crédito incluido, por fecha
+  const e2 = await eventoDePrueba('Vence cortesía');
+  await api('POST', 'tipos', { nombre: 'Invitado' });
+  await api('PUT', 'tipos/Invitado/reglas', { credito: 25 });
+  await api('POST', 'manillas/1/activar', { tipo: 'Invitado' });
+  await api('POST', 'recargas', { cod: '1', monto: 10, metodo: 'Efectivo' });
+  assert.equal((await api('PUT', `eventos/${e2.id}`, { vence: 'mal' })).status, 400);
+  await api('PUT', `eventos/${e2.id}`, { vence: 'cortesia', venceEn: new Date(Date.now() - 1000).toISOString() });
+  await server.vencer();
+  const f = (await api('GET', 'manillas/1')).body;
+  assert.equal(f.saldo, 10);
+  assert.equal(f.cortesia, 0);
+  await server.vencer(); // no vence dos veces
+  assert.equal((await api('GET', 'movimientos?tipo=Vencimiento')).body.total, 1);
+  assert.ok((await api('GET', 'sesion')).body.evento.vencido);
+  await libroCuadra();
+});
+
+test('consulta pública: el mismo código en dos eventos responde con el de su clave', async () => {
+  const s = (await api('GET', 'sesion')).body.evento; // evento «Vence cortesía», manilla 1 con saldo 10
+  const k1 = (await api('GET', 'etiquetas?desde=1&hasta=1')).body[0].clave;
+  await eventoDePrueba('Otro con 000001');
+  await api('POST', 'manillas/1/activar', {});
+  await api('POST', 'recargas', { cod: '1', monto: 77, metodo: 'Efectivo' });
+  const k2 = (await api('GET', 'etiquetas?desde=1&hasta=1')).body[0].clave;
+  assert.notEqual(k1, k2);
+  const r1 = await (await fetch(base + `saldo/1?k=${k1}`)).json();
+  const r2 = await (await fetch(base + `saldo/1?k=${k2}`)).json();
+  assert.equal(r1.saldo, 10);
+  assert.equal(r1.evento, s.nombre);
+  assert.equal(r2.saldo, 77);
+});
+
+// ---------- integración con iPass ----------
+function aviso(evento, { secreto = SECRETO, fecha = Date.now() } = {}) {
+  const cuerpo = JSON.stringify(evento);
+  const firma = 'sha256=' + crypto.createHmac('sha256', secreto).update(fecha + '.' + cuerpo).digest('hex');
+  return fetch(base + 'integracion/ipass/eventos', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Ipass-Fecha': String(fecha), 'X-Ipass-Firma': firma }, body: cuerpo })
+    .then(async (r) => ({ status: r.status, body: await r.json() }));
+}
+const evIpass = (o = {}) => ({
+  id: 'ip-carnaval', titulo: 'Carnaval 2027', estado: 'PUBLISHED', cashless: true, moneda: 'BOB',
+  organizador: { id: 'o1', nombre: 'Andes Live' },
+  funciones: [
+    { id: 's2', inicio: '2027-02-14T20:00:00.000Z', fin: null, recinto: 'Arena Pampa', ciudad: 'Santa Cruz', cancelada: false },
+    { id: 's1', inicio: '2027-02-13T20:00:00.000Z', fin: null, recinto: 'Arena Pampa', ciudad: 'Santa Cruz', cancelada: false },
+  ],
+  ...o,
+});
+
+test('iPass: el aviso firmado crea el evento, es idempotente y bloquea nombre y lugar', async () => {
+  assert.equal((await aviso(evIpass(), { secreto: 'otra' })).status, 401, 'firma con otra clave');
+  assert.equal((await aviso(evIpass(), { fecha: Date.now() - 10 * 60 * 1000 })).status, 401, 'aviso viejo');
+  assert.equal((await aviso({ ...evIpass(), id: 'ip-nada', cashless: false })).body.accion, 'ignorado');
+  const r = await aviso(evIpass());
+  assert.equal(r.status, 200);
+  assert.equal(r.body.accion, 'creado');
+  assert.equal((await aviso(evIpass())).body.accion, 'sin cambios');
+  const ev = (await api('GET', 'eventos')).body.find((e) => e.id === r.body.eventoId);
+  assert.equal(ev.nombre, 'Carnaval 2027');
+  assert.equal(ev.lugar, 'Arena Pampa · Santa Cruz');
+  assert.equal(ev.moneda, 'Bs');
+  assert.equal(ev.ipass.org, 'Andes Live');
+  assert.deepEqual(ev.ipass.funciones.map((f) => f.id), ['s1', 's2'], 'funciones ordenadas por fecha');
+  // Cambio en iPass: se actualiza.
+  assert.equal((await aviso(evIpass({ titulo: 'Carnaval 2027 · Oficial' }))).body.accion, 'actualizado');
+  // En cashless no se puede renombrar, pero sí configurar lo propio.
+  assert.equal((await api('PUT', `eventos/${ev.id}`, { nombre: 'Otro' })).status, 409);
+  assert.equal((await api('PUT', `eventos/${ev.id}`, { limCobro: 300 })).status, 200);
+});
+
+test('iPass: cancelar cierra el evento si no tiene movimientos, y nunca lo borra', async () => {
+  const r = await aviso(evIpass({ id: 'ip-chico', titulo: 'Peña chica' }));
+  assert.equal(r.body.accion, 'creado');
+  assert.equal((await aviso(evIpass({ id: 'ip-chico', titulo: 'Peña chica', estado: 'CANCELLED' }))).body.accion, 'actualizado');
+  const ev = (await api('GET', 'eventos')).body.find((e) => e.id === r.body.eventoId);
+  assert.ok(ev.fin, 'quedó cerrado');
+  assert.equal(ev.ipass.activo, false);
+});
+
+test('iPass: sincronizar trae los eventos con cashless', async () => {
+  ipass.eventos = [evIpass({ id: 'ip-sync', titulo: 'Festival Sync' }), evIpass({ id: 'ip-carnaval', titulo: 'Carnaval 2027 · Oficial' }), { id: 'roto' }];
+  const r = await api('POST', 'integracion/ipass/sincronizar');
+  assert.equal(r.status, 200);
+  assert.equal(r.body.creado, 1);
+  assert.equal(r.body.errores, 1);
+  const st = await api('GET', 'integracion/ipass');
+  assert.equal(st.body.configurado, true);
+  assert.ok(st.body.eventos >= 3);
+  assert.equal((await api('POST', 'integracion/ipass/sincronizar', null, 'u3')).status, 403, 'solo admin');
+});
+
+test('iPass: canje de entrada por manilla (una entrada, una manilla)', async () => {
+  const ev = (await api('GET', 'eventos')).body.find((e) => e.ipass?.id === 'ip-carnaval');
+  assert.equal((await api('POST', 'sesion/evento', { id: ev.id })).status, 200);
+  await api('POST', 'tipos', { nombre: 'VIP' });
+  await api('PUT', 'tipos/VIP/reglas', { credito: 50 });
+  await api('POST', 'manillas/registrar', { desde: 1, cantidad: 3 });
+  ipass.entradas['https://ipassticket.com/e?code=AB12C-D34EF'] = { evento: 'ip-carnaval', codigo: 'AB12C-D34EF', titular: { nombre: 'Juan Pérez', doc: '123 LP' }, tipo: 'vip' };
+  ipass.entradas['OTRO-EVENTO'] = { evento: 'ip-otro', codigo: 'OTRO-EVENTO', titular: { nombre: 'X' }, tipo: 'General' };
+  const ok = await api('POST', 'manillas/1/canjear', { entrada: 'https://ipassticket.com/e?code=AB12C-D34EF' });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal(ok.body.cli, 'Juan Pérez');
+  assert.equal(ok.body.tipo, 'VIP', 'tipo de cliente por nombre del tipo de entrada');
+  assert.equal(ok.body.saldo, 50, 'crédito incluido del VIP');
+  const dup = await api('POST', 'manillas/2/canjear', { entrada: 'https://ipassticket.com/e?code=AB12C-D34EF' });
+  assert.equal(dup.status, 409);
+  assert.match(dup.body.error, /#000001/);
+  assert.equal((await api('POST', 'manillas/2/canjear', { entrada: 'OTRO-EVENTO' })).status, 409);
+  assert.equal((await api('POST', 'manillas/2/canjear', { entrada: 'NO-EXISTE' })).status, 409);
+  const est = await api('GET', 'estado');
+  assert.equal(est.body.manillas['000001'].entrada, 'AB12C-D34EF');
+  // Al reponer una manilla perdida, la entrada pasa a la nueva.
+  await api('POST', 'manillas/1/bloquear', { motivo: 'perdida' });
+  assert.equal((await api('POST', 'manillas/1/reponer', { nueva: '3' })).status, 200);
+  assert.equal((await api('GET', 'estado')).body.manillas['000003'].entrada, 'AB12C-D34EF');
+});
+
+test('iPass: un evento propio no permite canje', async () => {
+  const propio = (await api('GET', 'eventos')).body.find((e) => !e.ipass && !e.fin);
+  await api('POST', 'sesion/evento', { id: propio.id });
+  const r = await api('POST', 'manillas/1/canjear', { entrada: 'X' });
+  assert.equal(r.status, 409);
+});
+
+// ---------- puntos, operadores, stock, monitor, reportes ----------
+test('puntos: tipo, estado y operadores asignados limitan dónde se cobra', async () => {
+  const r = await api('POST', 'eventos', { nombre: 'Feria Puntos' });
+  assert.equal(r.status, 201);
+  await api('POST', 'puntos', { nombre: 'Barra A' });
+  await api('POST', 'puntos', { nombre: 'Barra B' });
+  await api('POST', 'puntos', { nombre: 'Recarga 1' });
+  await api('POST', 'metodos', { nombre: 'Efectivo' });
+  assert.equal((await api('PUT', 'puntos/Recarga%201/datos', { tipo: 'recarga', ubicacion: 'Entrada norte' })).status, 200);
+  assert.equal((await api('PUT', 'puntos/Barra%20A/datos', { tipo: 'mal' })).status, 400);
+  await api('POST', 'manillas/registrar', { desde: 1, cantidad: 2 });
+  await api('POST', 'manillas/1/activar', {});
+  assert.equal((await api('POST', 'recargas', { cod: '1', monto: 100, metodo: 'Efectivo', punto: 'Recarga 1' })).status, 201);
+  assert.equal((await api('POST', 'recargas', { cod: '1', monto: 1, metodo: 'Efectivo', punto: 'Barra A' })).status, 409, 'no es punto de recarga');
+  assert.equal((await api('POST', 'cobros', { cod: '1', monto: 5, punto: 'Recarga 1' })).status, 409, 'no es punto de venta');
+  // Punto cerrado.
+  await api('PUT', 'puntos/Barra%20B/datos', { abierto: false });
+  const cer = await api('POST', 'cobros', { cod: '1', monto: 5, punto: 'Barra B' });
+  assert.equal(cer.status, 409);
+  assert.match(cer.body.error, /cerrado/);
+  // El operador u4 (punto) asignado solo a Barra A.
+  const ev = r.body.id;
+  await api('PUT', `eventos/${ev}/usuarios`, { ids: ['u4'] });
+  assert.equal((await api('PUT', 'puntos/Barra%20A/operadores', { ids: ['u4'] })).status, 200);
+  await api('POST', 'sesion/evento', { id: ev }, 'u4');
+  assert.equal((await api('POST', 'cobros', { cod: '1', monto: 5, punto: 'Barra A' }, 'u4')).status, 201);
+  await api('PUT', 'puntos/Barra%20B/datos', { abierto: true });
+  const otro = await api('POST', 'cobros', { cod: '1', monto: 5, punto: 'Barra B' }, 'u4');
+  assert.equal(otro.status, 403);
+  const est = await api('GET', 'estado');
+  const pa = est.body.puntosInfo.find((p) => p.nombre === 'Barra A');
+  assert.deepEqual(pa.operadores, ['u4']);
+  assert.equal(est.body.puntosInfo.find((p) => p.nombre === 'Recarga 1').ubicacion, 'Entrada norte');
+});
+
+test('stock: mínimo, alerta al cruzarlo y lista de alertas', async () => {
+  await api('POST', 'productos', { punto: 'Barra A', nombre: 'Singani', precio: 10, stock: 5, stockMin: 3 });
+  const est0 = await api('GET', 'estado');
+  const pr = est0.body.productos.find((p) => p.nombre === 'Singani');
+  assert.equal(pr.stockMin, 3);
+  const c1 = await api('POST', 'cobros', { cod: '1', punto: 'Barra A', items: [{ id: pr.id, cant: 1 }] });
+  assert.equal(c1.body.stockBajo.length, 0);
+  const c2 = await api('POST', 'cobros', { cod: '1', punto: 'Barra A', items: [{ id: pr.id, cant: 1 }] });
+  assert.deepEqual(c2.body.stockBajo, [{ nombre: 'Singani', stock: 3 }], 'avisa al llegar al mínimo');
+  const c3 = await api('POST', 'cobros', { cod: '1', punto: 'Barra A', items: [{ id: pr.id, cant: 1 }] });
+  assert.equal(c3.body.stockBajo.length, 0, 'no repite el aviso');
+  const est = await api('GET', 'estado');
+  assert.equal(est.body.alertasStock.find((a) => a.nombre === 'Singani').stock, 2);
+});
+
+test('monitor y conciliación', async () => {
+  const m = await api('GET', 'monitor');
+  assert.equal(m.status, 200);
+  assert.equal(m.body.total.rec, 100);
+  assert.ok(m.body.puntos.some((p) => p.punto === 'Barra A'));
+  assert.ok(m.body.ultimos.length > 0);
+  assert.equal((await api('GET', 'monitor', null, 'u4')).status, 403);
+  const c = await api('GET', 'conciliacion');
+  assert.equal(c.body.ok, true, JSON.stringify(c.body.diferencias));
+  // Una diferencia forzada se detecta.
+  await pool.query("UPDATE manillas SET saldo = saldo + 1 WHERE evento_id = (SELECT max(id) FROM eventos WHERE nombre = 'Feria Puntos') AND cod = '000001'");
+  const c2 = await api('GET', 'conciliacion');
+  assert.equal(c2.body.ok, false);
+  assert.equal(c2.body.diferencias[0].cod, '000001');
+  assert.equal(c2.body.diferencias[0].dif, 0.01);
+  await pool.query("UPDATE manillas SET saldo = saldo - 1 WHERE evento_id = (SELECT max(id) FROM eventos WHERE nombre = 'Feria Puntos') AND cod = '000001'");
+});
+
+test('reporte Excel: un .xlsx con todas las hojas', async () => {
+  const XLSX = require('../xlsx');
+  const r = await fetch(base + 'reporte.xlsx', { headers: { Cookie: cookies.u1 } });
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get('content-type'), /spreadsheetml/);
+  const buf = Buffer.from(await r.arrayBuffer());
+  const resumen = XLSX.leer(buf);
+  assert.equal(resumen[0][0], 'Concepto');
+  assert.ok(resumen.some((f) => f[0] === 'Conciliación' && /OK/.test(f[1])));
+  const zip = buf.toString('latin1');
+  for (const h of ['Movimientos', 'Medios de pago', 'Productos', 'Por punto', 'Por operador', 'Devoluciones', 'Conciliación']) assert.ok(zip.includes('xl/worksheets/sheet'), h);
+});
+
+test('operadores desde Excel: vista previa, errores y alta todo o nada', async () => {
+  const XLSX = require('../xlsx');
+  const archivo = (filas) => XLSX.escribir([{ nombre: 'Operadores', filas }]).toString('base64');
+  const plantilla = await fetch(base + 'usuarios/plantilla', { headers: { Cookie: cookies.u1 } });
+  assert.equal(plantilla.status, 200);
+  const malo = await api('POST', 'usuarios/importar', { archivo: archivo([
+    ['Nombre', 'Perfil', 'PIN o contraseña', 'Punto'],
+    ['Pepito Condori', 'Barra', '', 'Barra A'],
+    ['Pepito Condori', 'Caja', '', ''],
+    ['Sin perfil', 'Jefe', '', ''],
+    ['Rosa', 'Caja', '12', 'No existe'],
+  ]), confirmar: true });
+  assert.equal(malo.status, 200);
+  assert.equal(malo.body.creados, 0);
+  assert.equal(malo.body.conError, 3);
+  assert.ok(!('clave' in malo.body.filas[0]), 'no devuelve claves en la vista previa');
+  const ok = await api('POST', 'usuarios/importar', { archivo: archivo([
+    ['Nombre', 'Perfil', 'PIN o contraseña', 'Documento', 'Equipo', 'Punto'],
+    ['Pepito Condori', 'Barra', '', '123 LP', 'POS-01', 'barra a'],
+    ['Rosa Mamani', 'Cajero', '4821', '', 'POS-02', ''],
+  ]), confirmar: true });
+  assert.equal(ok.status, 201, JSON.stringify(ok.body));
+  assert.equal(ok.body.creados, 2);
+  const pep = ok.body.credenciales.find((x) => x.nombre === 'Pepito Condori');
+  assert.match(pep.clave, /^\d{6}$/, 'PIN generado');
+  assert.equal(ok.body.credenciales.find((x) => x.nombre === 'Rosa Mamani').clave, null);
+  const est = await api('GET', 'estado');
+  const u = est.body.usuarios.find((x) => x.nombre === 'Pepito Condori');
+  assert.equal(u.equipo, 'POS-01');
+  assert.ok(est.body.puntosInfo.find((p) => p.nombre === 'Barra A').operadores.includes(u.id));
+  // Con el PIN generado puede entrar.
+  const l = await fetch(base + 'login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ usuario: u.id, clave: pep.clave }) });
+  assert.equal(l.status, 200);
 });

@@ -61,7 +61,7 @@ const cuando=t=>new Date(t).toLocaleString("es-BO",{day:"numeric",month:"short",
 function movs(j){
   if(!j.movs||!j.movs.length)return"";
   return '<div class="movs"><h2>Últimos movimientos</h2>'+j.movs.map(m=>{
-    const tit=m.tipo==="Recarga"?"Recarga":m.tipo==="Anulación"?"Cobro anulado · "+esc(m.punto):esc(m.punto);
+    const tit=m.tipo==="Recarga"?"Recarga":m.tipo==="Crédito"?"Crédito de cortesía":m.tipo==="Ajuste"?"Ajuste de saldo":m.tipo==="Anulación"?"Cobro anulado · "+esc(m.punto):esc(m.punto);
     return `<div class="mv"><div>${tit}<small>${m.detalle?esc(m.detalle)+" · ":""}${cuando(m.t)}</small></div><b class="${m.monto>0?"mas":""}">${m.monto>0?"+":"−"} ${esc(j.moneda)} ${num(m.monto)}</b></div>`}).join("")+"</div>";
 }
 $("f").onsubmit=async e=>{e.preventDefault();$("b").disabled=true;
@@ -69,7 +69,7 @@ $("f").onsubmit=async e=>{e.preventDefault();$("b").disabled=true;
     const r=await fetch("api/saldo/"+encodeURIComponent($("cod").value.trim())+"?k="+encodeURIComponent($("k").value.trim()));
     const j=await r.json();
     if(!r.ok) throw new Error(j.error||"No se pudo consultar.");
-    $("r").innerHTML=`<div class="res"><small>Manilla #${esc(j.cod)}</small><div class="s">${esc(j.moneda)} ${(+j.saldo).toLocaleString("es-BO",{maximumFractionDigits:2})}</div><span class="pill ${j.estado==="Activa"?"":"b"}">${esc(j.estado)}</span>${j.estado==="Bloqueada"?'<p style="margin:10px 0 0;font-size:.85rem">Tu manilla está bloqueada. Acércate a caja.</p>':""}</div>`+movs(j);
+    $("r").innerHTML=`<div class="res"><small>${j.evento?esc(j.evento)+" · ":""}Manilla #${esc(j.cod)}</small><div class="s">${esc(j.moneda)} ${(+j.saldo).toLocaleString("es-BO",{maximumFractionDigits:2})}</div>${j.cortesia>0?`<p style="margin:0 0 8px;font-size:.85rem">Incluye ${esc(j.moneda)} ${num(j.cortesia)} de crédito de cortesía (no se devuelve en dinero).</p>`:""}<span class="pill ${j.estado==="Activa"?"":"b"}">${esc(j.estado)}</span>${j.estado==="Bloqueada"?'<p style="margin:10px 0 0;font-size:.85rem">Tu manilla está bloqueada. Acércate a caja.</p>':""}</div>`+movs(j);
   }catch(x){$("r").innerHTML=`<div class="res err">${esc(x.message)}</div>`}
   $("b").disabled=false};
 if(q){$("cod").value=q;if(qk){$("k").value=qk;$("f").requestSubmit()}else $("k").focus()}

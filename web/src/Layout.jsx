@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
-import { BarChart3, CreditCard, Download, LayoutDashboard, LogOut, Settings, ShoppingCart, Undo2, Wallet } from 'lucide-react';
+import { Activity, BarChart3, CalendarDays, CreditCard, Download, LayoutDashboard, LogOut, Settings, ShoppingCart, Undo2, Wallet } from 'lucide-react';
 import { useApp } from './store.jsx';
 import { Logo } from './ui.jsx';
+import { SelectorEvento } from './Evento.jsx';
 import { iniciales, pantallasDe, ROL } from './util.js';
 
-export const ICONOS = { inicio: LayoutDashboard, manillas: CreditCard, recargas: Wallet, cobro: ShoppingCart, cierre: Undo2, reportes: BarChart3, config: Settings };
+export const ICONOS = { inicio: LayoutDashboard, manillas: CreditCard, recargas: Wallet, cobro: ShoppingCart, cierre: Undo2, reportes: BarChart3, config: Settings, eventos: CalendarDays, monitor: Activity };
 
 // Solo se ofrece instalar en celulares y tablets.
 const ES_MOVIL = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || (matchMedia('(pointer:coarse)').matches && !matchMedia('(pointer:fine)').matches);
@@ -29,6 +30,7 @@ export default function Layout() {
     <div className="app">
       <aside className="side">
         <div className="brandbox"><Logo marca={m} /><div><b>{m.nombre || 'Sistema Cashless'}</b><small>{m.lema || 'Pagos con manilla'}</small></div></div>
+        <SelectorEvento />
         <nav className="nav"><span className="nav-l">Menú</span>{links}</nav>
         {inst && <button className="btn block" style={{ marginBottom: 10 }} onClick={instalar}><Download />Instalar app</button>}
         <div className="me">
@@ -40,6 +42,7 @@ export default function Layout() {
       <div className="main">
         <div className="topbar">
           <Logo marca={m} /><b>{m.nombre || 'Sistema Cashless'}</b>
+          <SelectorEvento compacto />
           {inst && <button className="iconbtn" onClick={instalar} aria-label="Instalar app"><Download /></button>}
           <span className="avatar" title={yo.nombre}>{iniciales(yo.nombre)}</span>
           <button className="iconbtn" onClick={() => salir()} aria-label="Cerrar sesión"><LogOut /></button>
