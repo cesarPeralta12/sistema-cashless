@@ -49,6 +49,10 @@ Cuerpo (el **evento**, siempre completo; los campos marcados `?` pueden ser `nul
   "funciones": [
     { "id": "ses1", "inicio": "2027-02-13T20:00:00.000Z", "fin": "2027-02-14T04:00:00.000Z?",
       "recinto": "Arena Pampa", "ciudad": "Santa Cruz?", "cancelada": false }
+  ],
+  "tiposEntrada": [                   // TicketType del evento (todos, aunque estén agotados u ocultos)
+    { "id": "tt1", "nombre": "General" },
+    { "id": "tt2", "nombre": "VIP" }
   ]
 }
 ```
@@ -69,6 +73,14 @@ Qué hace cashless:
 - `cashless:false` o `CANCELLED` → el evento queda marcado así en cashless; **nunca se borra** (puede tener saldo).
   Si no tiene movimientos y está abierto, se cierra.
 - Un evento nunca visto con `cashless:false` → `ignorado`.
+- `tiposEntrada` → crea en ese evento un **tipo de cliente** por cada tipo de entrada (mismo nombre, sin límites ni
+  crédito; el administrador los pone en cashless). Si ya había uno creado a mano con ese nombre, se vincula y
+  conserva sus reglas. Si en iPass cambia el nombre, cambia en cashless (por el `id`). Si un tipo ya no viene, queda
+  marcado «ya no está en iPass» y **no se borra**. En cashless esos tipos no se renombran ni se quitan.
+  Cada fecha de iPass tiene sus propios tipos: los que tienen el **mismo nombre** (sin distinguir mayúsculas) se
+  juntan en un solo tipo de cliente. El canje busca el tipo por nombre (`tipoEntrada`), así que no hace falta el id.
+  Si el campo no viene (o es `null`), los tipos de cliente no se tocan. La lista de sincronizar (sección 2) usa el
+  mismo formato de evento, así que también debe traer `tiposEntrada`.
 
 ## 2. Cashless → iPass: lista de eventos (sincronizar)
 

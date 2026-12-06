@@ -415,14 +415,14 @@ function FilaTipo({ t }) {
   const cambio = (tope || '0') !== String(t.tope || 0) || r !== t.restringido || (cr || '0') !== String(t.credito || 0);
   return (
     <tr>
-      <td><strong>{t.nombre}</strong></td>
+      <td><strong>{t.nombre}</strong>{t.ipass && <> <span className={'pill ' + (t.ipass.activo ? 'ok' : 'warn')} title={t.ipass.activo ? 'Tipo de entrada de iPass: el nombre se cambia en iPass' : 'Este tipo de entrada ya no está en iPass'}>{t.ipass.activo ? 'iPass' : 'ya no está en iPass'}</span></>}</td>
       <td><input className="mini-in" type="number" min="0" step="0.01" value={tope} onChange={(e) => setTope(e.target.value)} placeholder="Sin límite" aria-label={'Tope diario de ' + t.nombre} /></td>
       <td><label className="chk"><input type="checkbox" checked={r} onChange={(e) => setR(e.target.checked)} />{r ? 'Sí' : 'No'}</label></td>
       <td><input className="mini-in" type="number" min="0" step="0.01" value={cr} onChange={(e) => setCr(e.target.value)} placeholder="Sin crédito" aria-label={'Crédito incluido de ' + t.nombre} /></td>
       <td><div className="acts">
         <button className="btn sm primary" disabled={!cambio} onClick={() => accion(() => put(`tipos/${enc(t.nombre)}/reglas`, { tope, restringido: r, credito: cr }), { ok: `Reglas de ${t.nombre} guardadas${+tope ? ' · tope ' + money(+tope) : ''}` }).catch(() => {})}>Guardar</button>
-        <button className="btn sm" onClick={() => setModal(<Confirmar titulo={`Renombrar ${t.nombre}`} campo={{ label: 'Nuevo nombre' }} boton="Guardar" onSi={(v) => accion(() => put(`tipos/${enc(t.nombre)}`, { nombre: v }), { ok: 'Tipo renombrado', silencio: true })} />)}><Pencil /></button>
-        <button className="btn sm danger" aria-label={'Quitar ' + t.nombre} onClick={() => accion(() => del(`tipos/${enc(t.nombre)}`), { ok: 'Tipo quitado' }).catch(() => {})}><Trash2 /></button>
+        {!t.ipass && <button className="btn sm" onClick={() => setModal(<Confirmar titulo={`Renombrar ${t.nombre}`} campo={{ label: 'Nuevo nombre' }} boton="Guardar" onSi={(v) => accion(() => put(`tipos/${enc(t.nombre)}`, { nombre: v }), { ok: 'Tipo renombrado', silencio: true })} />)}><Pencil /></button>}
+        {!t.ipass && <button className="btn sm danger" aria-label={'Quitar ' + t.nombre} onClick={() => accion(() => del(`tipos/${enc(t.nombre)}`), { ok: 'Tipo quitado' }).catch(() => {})}><Trash2 /></button>}
       </div></td>
     </tr>
   );
@@ -437,14 +437,14 @@ function Tipos() {
     <div className="grid g-side">
       <section className="panel flush">
         <div className="ph"><h3>Tipos de cliente</h3></div>
-        <p className="muted" style={{ margin: '-6px 20px 12px', fontSize: 13.5 }}>Tope diario: lo máximo que puede gastar por día. Restringido: no puede comprar productos marcados como restringidos (p. ej. menores de edad). Crédito incluido: saldo de cortesía que recibe al activar la manilla (se gasta primero y no se devuelve en dinero).</p>
+        <p className="muted" style={{ margin: '-6px 20px 12px', fontSize: 13.5 }}>Tope diario: lo máximo que puede gastar por día. Restringido: no puede comprar productos marcados como restringidos (p. ej. menores de edad). Crédito incluido: saldo de cortesía que recibe al activar la manilla (se gasta primero y no se devuelve en dinero).{D.evento?.ipass && ' Los tipos de entrada de iPass aparecen solos al sincronizar (sello iPass): solo ponles límites o crédito.'}</p>
         <form className="row" style={{ padding: '0 20px 14px' }} onSubmit={async (e) => { e.preventDefault(); if (!nom.trim()) return; try { await accion(() => post('tipos', { nombre: nom }), { ok: 'Tipo agregado' }); setNom(''); } catch { /* aviso */ } }}>
           <div><input value={nom} onChange={(e) => setNom(e.target.value)} placeholder="Ej.: General, VIP, Menor de edad" aria-label="Nuevo tipo" /></div>
           <button className="btn primary"><Plus />Agregar</button>
         </form>
         <div className="tbl"><table>
           <thead><tr><th>Tipo</th><th>Tope diario</th><th>Restringido</th><th>Crédito incluido</th><th /></tr></thead>
-          <tbody>{(D.tiposInfo || []).length ? D.tiposInfo.map((t) => <FilaTipo key={t.nombre + t.tope + t.restringido + t.credito} t={t} />) : <FilaVacia cols={5} titulo="Sin tipos de cliente" texto="Ej.: General, VIP, Menor de edad." />}</tbody>
+          <tbody>{(D.tiposInfo || []).length ? D.tiposInfo.map((t) => <FilaTipo key={t.nombre + t.tope + t.restringido + t.credito + !!t.ipass} t={t} />) : <FilaVacia cols={5} titulo="Sin tipos de cliente" texto="Ej.: General, VIP, Menor de edad." />}</tbody>
         </table></div>
       </section>
       <Panel titulo="Monto máximo por cobro" icono={ShieldAlert} sub="Evita errores de digitación grandes. Déjalo vacío para no limitar.">

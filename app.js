@@ -262,7 +262,7 @@ function crearApp(pool, opciones = {}) {
           COALESCE(array_agg(pu.usuario_id) FILTER (WHERE pu.usuario_id IS NOT NULL), '{}') AS operadores
         FROM puntos p LEFT JOIN puntos_usuarios pu ON pu.evento_id = p.evento_id AND pu.punto = p.nombre
         WHERE p.evento_id = $1 GROUP BY p.evento_id, p.nombre ORDER BY p.creado`, [E]),
-      pool.query('SELECT nombre, tope_diario, restringido, credito FROM tipos WHERE evento_id = $1 ORDER BY creado', [E]),
+      pool.query('SELECT nombre, tope_diario, restringido, credito, ipass_id, ipass_activo FROM tipos WHERE evento_id = $1 ORDER BY creado', [E]),
       pool.query('SELECT nombre FROM metodos WHERE evento_id = $1 ORDER BY creado', [E]),
       solo ? { rows: [] } : pool.query('SELECT cod, est, cli, doc, tel, tipo, saldo, cortesia, chip, entrada FROM manillas WHERE evento_id = $1 ORDER BY cod', [E]),
       pool.query(`SELECT id, t, tipo, cod, monto, cort, punto, op, met, anula, motivo, turno_id, detalle FROM movimientos
@@ -278,7 +278,8 @@ function crearApp(pool, opciones = {}) {
       evento: fmtEvento(ev),
       moneda: ev.moneda,
       limCobro: aUnidades(ev.lim_cobro),
-      tiposInfo: tp.rows.map((r) => ({ nombre: r.nombre, tope: aUnidades(r.tope_diario), restringido: r.restringido, credito: aUnidades(r.credito) })),
+      tiposInfo: tp.rows.map((r) => ({ nombre: r.nombre, tope: aUnidades(r.tope_diario), restringido: r.restringido, credito: aUnidades(r.credito),
+        ipass: r.ipass_id ? { activo: r.ipass_activo !== false } : null })),
       pol: { devolver: ev.pol_devolver, mantener: ev.pol_mantener, cerrar: ev.pol_cerrar },
       puntos: pt.rows.map((r) => r.nombre),
       puntosInfo: pt.rows,
@@ -606,8 +607,23 @@ function crearApp(pool, opciones = {}) {
     })).sort((x, y) => String(x.inicio).localeCompare(String(y.inicio)));
     const f0 = funciones.find((f) => !f.cancelada) || funciones[0];
     const estado = String(b.estado ?? '').slice(0, 20);
+    // Tipos de entrada: si iPass no manda el campo (null), no se tocan los tipos de cliente.
+    // Cada fecha de iPass tiene sus propios tipos: «General» de tres noches llega tres veces con id distinto.
+    // Se juntan por nombre (sin distinguir mayúsculas) en un solo tipo de cliente con todos sus ids.
+    let tiposEntrada = null;
+    if (Array.isArray(b.tiposEntrada)) {
+      const porNombre = new Map();
+      for (const t of b.tiposEntrada.slice(0, 1000)) {
+        const tid = String(t?.id ?? '').trim().slice(0, 64), nombre = String(t?.nombre ?? '').trim().slice(0, 40);
+        if (!tid || !nombre) continue;
+        const k = nombre.toLowerCase();
+        if (!porNombre.has(k)) porNombre.set(k, { nombre, ids: [] });
+        if (!porNombre.get(k).ids.includes(tid)) porNombre.get(k).ids.push(tid);
+      }
+      tiposEntrada = [...porNombre.values()].slice(0, 100);
+    }
     return {
-      id, titulo, estado, funciones,
+      id, titulo, estado, funciones, tiposEntrada,
       activo: b.cashless === true && estado !== 'CANCELLED',
       moneda: MONEDAS[b.moneda] || String(b.moneda || 'Bs').slice(0, 5),
       org: String(b.organizador?.nombre ?? '').trim().slice(0, 80),
@@ -616,6 +632,50 @@ function crearApp(pool, opciones = {}) {
   }
   const ESTADO_IPASS = { DRAFT: 'borrador', PENDING_REVIEW: 'en revisión', PUBLISHED: 'publicado', CANCELLED: 'cancelado' };
   // Crea o actualiza el evento que viene de iPass. Nunca borra: un evento puede tener saldo en manillas.
+  // Crea o actualiza los tipos de cliente desde los tipos de entrada de iPass. Nunca borra: puede haber manillas con ese tipo.
+  // Devuelve la lista de cambios (texto) para la auditoría.
+  async function sincronizarTiposIpass(c, E, lista) {
+    if (!lista) return [];
+    const cambios = [];
+    const filas = (await c.query('SELECT nombre, ipass_id, ipass_activo FROM tipos WHERE evento_id = $1', [E])).rows;
+    const usadas = new Set();
+    const guardar = async (f, nombre, id) => {
+      await c.query('UPDATE tipos SET nombre = $3, ipass_id = $4, ipass_activo = TRUE WHERE evento_id = $1 AND nombre = $2', [E, f.nombre, nombre, id]);
+      if (nombre !== f.nombre) await c.query('UPDATE manillas SET tipo = $3 WHERE evento_id = $1 AND tipo = $2', [E, f.nombre, nombre]);
+      Object.assign(f, { nombre, ipass_id: id, ipass_activo: true });
+    };
+    for (const t of lista) {
+      const id = t.ids[0], k = t.nombre.toLowerCase();
+      // 1) mismo tipo de iPass (por cualquiera de sus ids): puede haber cambiado de nombre.
+      let f = filas.find((x) => !usadas.has(x) && x.ipass_id && t.ids.includes(x.ipass_id));
+      if (f) {
+        const libre = !filas.some((x) => x !== f && x.nombre.toLowerCase() === k);
+        const nombre = libre ? t.nombre : f.nombre;
+        if (nombre !== f.nombre) cambios.push(`${f.nombre} → ${nombre}`);
+        else if (f.ipass_activo === false) cambios.push(`de nuevo en iPass: ${f.nombre}`);
+        if (nombre !== f.nombre || f.ipass_activo !== true || f.ipass_id !== id) await guardar(f, nombre, id);
+        usadas.add(f); continue;
+      }
+      // 2) mismo nombre: un tipo creado a mano (conserva sus reglas) o uno de iPass cuyo id ya no viene.
+      f = filas.find((x) => !usadas.has(x) && x.nombre.toLowerCase() === k);
+      if (f) {
+        if (!f.ipass_id) cambios.push(`vinculado ${f.nombre}`);
+        else if (f.ipass_activo === false) cambios.push(`de nuevo en iPass: ${f.nombre}`);
+        if (f.ipass_activo !== true || f.ipass_id !== id) await guardar(f, f.nombre, id);
+        usadas.add(f); continue;
+      }
+      await c.query('INSERT INTO tipos (evento_id, nombre, ipass_id, ipass_activo) VALUES ($1, $2, $3, TRUE)', [E, t.nombre, id]);
+      const n = { nombre: t.nombre, ipass_id: id, ipass_activo: true };
+      filas.push(n); usadas.add(n); cambios.push(`nuevo ${t.nombre}`);
+    }
+    for (const f of filas) {
+      if (f.ipass_id && f.ipass_activo !== false && !usadas.has(f)) {
+        await c.query('UPDATE tipos SET ipass_activo = FALSE WHERE evento_id = $1 AND nombre = $2', [E, f.nombre]);
+        cambios.push(`ya no está en iPass: ${f.nombre}`);
+      }
+    }
+    return cambios;
+  }
   async function aplicarEventoIpass(c, d, quien) {
     const e = (await c.query('SELECT * FROM eventos WHERE ipass_id = $1 FOR UPDATE', [d.id])).rows[0];
     if (!e) {
@@ -624,7 +684,8 @@ function crearApp(pool, opciones = {}) {
           VALUES ($1, $2, $3, 'iPass', md5(random()::text || clock_timestamp()::text) || md5(clock_timestamp()::text || random()::text), $4, $5, $6, TRUE, now(), $7)
           RETURNING id`, [d.titulo, d.lugar, d.moneda, d.id, d.org, d.estado, JSON.stringify(d.funciones)])).rows[0];
       await c.query("INSERT INTO usuarios_eventos (usuario_id, evento_id) SELECT id, $1 FROM usuarios WHERE rol = 'admin' ON CONFLICT DO NOTHING", [n.id]);
-      await auditar(quien, 'Evento recibido de iPass', `${d.titulo}${d.org ? ' · ' + d.org : ''} · ${d.funciones.length} función(es)`, c, n.id);
+      const ct = await sincronizarTiposIpass(c, n.id, d.tiposEntrada);
+      await auditar(quien, 'Evento recibido de iPass', `${d.titulo}${d.org ? ' · ' + d.org : ''} · ${d.funciones.length} función(es)${d.tiposEntrada ? ` · ${ct.length} tipo(s) de entrada` : ''}`, c, n.id);
       return { accion: 'creado', eventoId: Number(n.id) };
     }
     const igual = (await c.query(`SELECT nombre = $2 AND lugar = $3 AND ipass_org IS NOT DISTINCT FROM $4 AND ipass_estado IS NOT DISTINCT FROM $5
@@ -632,7 +693,9 @@ function crearApp(pool, opciones = {}) {
       [e.id, d.titulo, d.lugar, d.org, d.estado, d.activo, JSON.stringify(d.funciones)])).rows[0].igual;
     await c.query(`UPDATE eventos SET nombre = $2, lugar = $3, ipass_org = $4, ipass_estado = $5, ipass_activo = $6, funciones = $7, ipass_sync = now() WHERE id = $1`,
       [e.id, d.titulo, d.lugar, d.org, d.estado, d.activo, JSON.stringify(d.funciones)]);
-    if (igual) return { accion: 'sin cambios', eventoId: Number(e.id) };
+    const ct = await sincronizarTiposIpass(c, e.id, d.tiposEntrada);
+    if (ct.length) await auditar(quien, 'Tipos de entrada desde iPass', ct.join(' · '), c, e.id);
+    if (igual) return { accion: ct.length ? 'actualizado' : 'sin cambios', eventoId: Number(e.id) };
     let cerro = false;
     if (!d.activo && !e.fin) {
       const mov = await c.query('SELECT 1 FROM movimientos WHERE evento_id = $1 LIMIT 1', [e.id]);
@@ -884,6 +947,11 @@ function crearApp(pool, opciones = {}) {
   }));
 
   // ---------- configuración del evento ----------
+  // Los tipos que vienen de iPass no se renombran ni se quitan aquí: el canje los busca por el nombre de la entrada.
+  async function tipoNoIpass(E, nombre) {
+    const r = await pool.query('SELECT 1 FROM tipos WHERE evento_id = $1 AND nombre = $2 AND ipass_id IS NOT NULL', [E, nombre]);
+    if (r.rowCount) throw new Fallo(409, 'Este tipo viene de iPass: el nombre se cambia en iPass y no se puede quitar aquí.');
+  }
   const ETIQ = { puntos: 'punto de consumo', tipos: 'tipo de cliente', metodos: 'método de recarga' };
   for (const [ruta, tabla, campo] of [['puntos', 'puntos', 'El nombre del punto'], ['tipos', 'tipos', 'El tipo'], ['metodos', 'metodos', 'El método']]) {
     app.post(`/api/${ruta}`, puede('configurar'), h(async (req, res) => {
@@ -897,6 +965,7 @@ function crearApp(pool, opciones = {}) {
       const nuevo = texto(req.body.nombre, campo, 40);
       const viejo = req.params.nombre, E = evId(req);
       if (nuevo === viejo) return res.json({ ok: true });
+      if (tabla === 'tipos') await tipoNoIpass(E, viejo);
       try {
         await tx(async (c) => {
           const r = await c.query(`UPDATE ${tabla} SET nombre = $3 WHERE evento_id = $1 AND nombre = $2`, [E, viejo, nuevo]);
@@ -912,6 +981,7 @@ function crearApp(pool, opciones = {}) {
       res.json({ ok: true });
     }));
     app.delete(`/api/${ruta}/:nombre`, puede('configurar'), h(async (req, res) => {
+      if (tabla === 'tipos') await tipoNoIpass(evId(req), req.params.nombre);
       const r = await pool.query(`DELETE FROM ${tabla} WHERE evento_id = $1 AND nombre = $2`, [evId(req), req.params.nombre]);
       if (r.rowCount) await aud(req, `Quitó ${ETIQ[ruta]}`, req.params.nombre);
       res.json({ ok: true });

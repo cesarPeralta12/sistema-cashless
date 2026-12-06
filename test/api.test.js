@@ -833,6 +833,43 @@ test('iPass: canje de entrada por manilla (una entrada, una manilla)', async () 
   assert.equal((await api('GET', 'estado')).body.manillas['000003'].entrada, 'AB12C-D34EF');
 });
 
+test('iPass: los tipos de entrada crean tipos de cliente, se vinculan y no se borran', async () => {
+  const r = await aviso(evIpass({ id: 'ip-tipos', titulo: 'Fiesta Tipos', tiposEntrada: [{ id: 't1', nombre: 'General' }, { id: 't2', nombre: 'VIP' }] }));
+  assert.equal(r.body.accion, 'creado');
+  assert.equal((await api('POST', 'sesion/evento', { id: r.body.eventoId })).status, 200);
+  let tipos = (await api('GET', 'estado')).body.tiposInfo;
+  assert.deepEqual(tipos.map((t) => [t.nombre, t.ipass?.activo]), [['General', true], ['VIP', true]]);
+  // Se ponen límites aquí; no se renombra ni se quita.
+  assert.equal((await api('PUT', 'tipos/VIP/reglas', { credito: 30, tope: 100 })).status, 200);
+  assert.equal((await api('PUT', 'tipos/VIP', { nombre: 'Vip2' })).status, 409);
+  assert.equal((await api('DELETE', 'tipos/VIP')).status, 409);
+  // Un tipo creado a mano con el mismo nombre que uno nuevo de iPass se vincula y conserva su crédito.
+  await api('POST', 'tipos', { nombre: 'palco' });
+  await api('PUT', 'tipos/palco/reglas', { credito: 80 });
+  assert.equal((await aviso(evIpass({ id: 'ip-tipos', titulo: 'Fiesta Tipos', tiposEntrada: [{ id: 't1', nombre: 'General' }, { id: 't2', nombre: 'VIP Gold' }, { id: 't3', nombre: 'Palco' }] }))).body.accion, 'actualizado');
+  tipos = (await api('GET', 'estado')).body.tiposInfo;
+  const T = Object.fromEntries(tipos.map((t) => [t.nombre, t]));
+  assert.equal(T['VIP Gold'].credito, 30, 'renombrado en iPass conserva sus reglas');
+  assert.equal(T.palco.credito, 80); assert.ok(T.palco.ipass);
+  // Sin el campo no se toca nada; sin un tipo, queda marcado, no se borra.
+  assert.equal((await aviso(evIpass({ id: 'ip-tipos', titulo: 'Fiesta Tipos' }))).body.accion, 'sin cambios');
+  await aviso(evIpass({ id: 'ip-tipos', titulo: 'Fiesta Tipos', tiposEntrada: [{ id: 't1', nombre: 'General' }, { id: 't3', nombre: 'Palco' }] }));
+  tipos = (await api('GET', 'estado')).body.tiposInfo;
+  assert.equal(tipos.find((t) => t.nombre === 'VIP Gold').ipass.activo, false);
+  assert.equal(tipos.length, 3);
+  // Varias fechas: «General» llega con un id por fecha → un solo tipo; si se borra una fecha, sigue activo.
+  await aviso(evIpass({ id: 'ip-tipos', titulo: 'Fiesta Tipos', tiposEntrada: [{ id: 't1', nombre: 'General' }, { id: 't4', nombre: 'general' }, { id: 't5', nombre: 'General' }, { id: 't3', nombre: 'Palco' }] }));
+  await aviso(evIpass({ id: 'ip-tipos', titulo: 'Fiesta Tipos', tiposEntrada: [{ id: 't5', nombre: 'General' }, { id: 't3', nombre: 'Palco' }] }));
+  tipos = (await api('GET', 'estado')).body.tiposInfo;
+  assert.equal(tipos.filter((t) => t.nombre.toLowerCase() === 'general').length, 1);
+  assert.equal(tipos.find((t) => t.nombre === 'General').ipass.activo, true);
+  // Vuelve un tipo que se había quitado: se reactiva, no se duplica.
+  await aviso(evIpass({ id: 'ip-tipos', titulo: 'Fiesta Tipos', tiposEntrada: [{ id: 't5', nombre: 'General' }, { id: 't3', nombre: 'Palco' }, { id: 't9', nombre: 'VIP Gold' }] }));
+  tipos = (await api('GET', 'estado')).body.tiposInfo;
+  assert.equal(tipos.length, 3);
+  assert.equal(tipos.find((t) => t.nombre === 'VIP Gold').ipass.activo, true);
+});
+
 test('iPass: un evento propio no permite canje', async () => {
   const propio = (await api('GET', 'eventos')).body.find((e) => !e.ipass && !e.fin);
   await api('POST', 'sesion/evento', { id: propio.id });

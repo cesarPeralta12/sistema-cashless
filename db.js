@@ -277,6 +277,10 @@ CREATE TABLE IF NOT EXISTS puntos_usuarios (
   PRIMARY KEY (evento_id, punto, usuario_id),
   FOREIGN KEY (evento_id, punto) REFERENCES puntos(evento_id, nombre) ON DELETE CASCADE ON UPDATE CASCADE
 );
+-- Tipo de cliente que viene de un tipo de entrada de iPass: id en iPass y si sigue existiendo allá.
+ALTER TABLE tipos ADD COLUMN IF NOT EXISTS ipass_id TEXT;
+ALTER TABLE tipos ADD COLUMN IF NOT EXISTS ipass_activo BOOLEAN;
+CREATE UNIQUE INDEX IF NOT EXISTS tipos_ipass ON tipos (evento_id, ipass_id) WHERE ipass_id IS NOT NULL;
 -- Stock mínimo: por debajo, el producto aparece en alertas.
 ALTER TABLE productos ADD COLUMN IF NOT EXISTS stock_min INTEGER;
 -- Datos opcionales del operador (carga masiva desde Excel): documento, teléfono y equipo asignado.

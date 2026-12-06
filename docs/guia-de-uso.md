@@ -33,8 +33,8 @@ Si un operador tiene puntos asignados, **solo puede trabajar en esos**. Un punto
 
 ### 1.4 Tipos de cliente (Configuración → Tipos y límites)
 - General, VIP, Menor… Con tope de gasto diario, productos restringidos y **crédito incluido**.
-- Si el evento es de iPass, ponles **el mismo nombre que los tipos de entrada** (ej. «VIP»): al canjear, la
-  manilla toma ese tipo y su crédito solo.
+- Si el evento es de iPass, los tipos de entrada aparecen solos (sello **iPass**) al recibir o sincronizar el
+  evento: solo ponles tope, restricción o crédito. Al canjear, la manilla toma el tipo de su entrada y su crédito.
 
 ### 1.5 Métodos de recarga
 Efectivo, QR, tarjeta… (Configuración → Métodos de recarga).
