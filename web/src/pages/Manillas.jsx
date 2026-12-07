@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Ban, Link2, Printer, RefreshCw, Search, Tag, Ticket, Unlock, UserPlus } from 'lucide-react';
+import { Ban, Link2, RefreshCw, Search, Tag, Ticket, Unlock, UserPlus } from 'lucide-react';
 import { post } from '../api.js';
 import { useApp } from '../store.jsx';
 import { Estado, FilaVacia, Head, Msg, Panel, useMsg } from '../ui.jsx';
@@ -16,7 +16,6 @@ export default function Manillas() {
   const conIpass = !!D.evento?.ipass;
   const canjeando = conIpass && modo === 'canje';
   const [q, setQ] = useState(''), [est, setEst] = useState('');
-  const [eD, setED] = useState(''), [eH, setEH] = useState('');
 
   const todas = Object.values(D.manillas);
   const ql = q.toLowerCase();
@@ -42,12 +41,6 @@ export default function Manillas() {
       (r) => `✓ Entrada ${r.entrada} canjeada: manilla #${k} para ${r.cli || 'el titular'}${r.tipo ? ' (' + r.tipo + ')' : r.tipoEntrada ? ` (entrada ${r.tipoEntrada}, sin tipo de cliente con ese nombre)` : ''}${r.cortesia > 0 ? ` con ${money(r.cortesia)} de crédito incluido` : ''}.`);
     if (r) { setCod(''); setEntrada(''); }
   };
-  const etiquetas = (e) => {
-    e.preventDefault();
-    const d = Math.floor(+eD), h = Math.floor(+eH);
-    if (!(d >= 1) || !(h >= d) || h - d > 499) return toast('Indica un rango válido (máximo 500 etiquetas).', true);
-    window.open(`/etiquetas.html?desde=${d}&hasta=${h}`, '_blank');
-  };
   const reponer = (m) => setModal(
     <Confirmar titulo={`Reponer manilla perdida #${m.cod}`} texto={`Se traspasan ${money(m.saldo)} y los datos del titular a una manilla nueva; la perdida queda cerrada.`}
       campo={{ label: 'Nueva manilla (disponible)', placeholder: '000002' }} boton="Traspasar saldo"
@@ -61,7 +54,7 @@ export default function Manillas() {
         {[['Registradas', todas.length], ['Activas', cuenta('Activa')], ['Disponibles', cuenta('Disponible')], ['Bloqueadas', cuenta('Bloqueada')]]
           .map(([a, b]) => <div className="kpi" key={a}><span>{a}</span><b>{b.toLocaleString('es-BO')}</b></div>)}
       </div>
-      <div className="grid g3" style={{ marginBottom: 16 }}>
+      <div className="grid g2" style={{ marginBottom: 16 }}>
         <Panel titulo={canjeando ? 'Canjear entrada iPass' : 'Activar manilla'} icono={canjeando ? Ticket : UserPlus}
           sub={canjeando ? 'Lee el QR de la entrada: iPass la confirma y la manilla queda a nombre del titular.' : 'Asigna una manilla disponible a un cliente.'}>
           {conIpass && (
@@ -104,15 +97,6 @@ export default function Manillas() {
             </div>
             <button className="btn primary" disabled={!desde || !cant}>Registrar</button>
             <Msg m={mReg} />
-          </form>
-        </Panel>
-        <Panel titulo="Etiquetas con QR" icono={Printer} sub="Imprime etiquetas para pegar en las manillas (máx. 500).">
-          <form className="form" onSubmit={etiquetas}>
-            <div className="row">
-              <div><label htmlFor="et-d">Desde</label><input id="et-d" type="number" min="1" value={eD} onChange={(e) => setED(e.target.value)} placeholder="1" /></div>
-              <div><label htmlFor="et-h">Hasta</label><input id="et-h" type="number" min="1" value={eH} onChange={(e) => setEH(e.target.value)} placeholder="60" /></div>
-            </div>
-            <button className="btn">Generar etiquetas</button>
           </form>
         </Panel>
       </div>
