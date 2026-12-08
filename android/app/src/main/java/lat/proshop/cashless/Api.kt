@@ -14,7 +14,8 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 // red = true: no sabemos si la operación llegó al servidor (se reintenta con el mismo identificador).
-class ApiError(message: String, val status: Int = 0, val red: Boolean = false) : Exception(message)
+// elegirEvento = true: la sesión no tiene evento (hay que elegir uno).
+class ApiError(message: String, val status: Int = 0, val red: Boolean = false, val elegirEvento: Boolean = false) : Exception(message)
 
 // Conexión con la API del sistema (la misma que usa el panel web). La sesión es la cookie "sid".
 class Api(private val prefs: SharedPreferences) {
@@ -56,8 +57,9 @@ class Api(private val prefs: SharedPreferences) {
             if (!tipo.contains("application/json")) throw ApiError("El servidor no está respondiendo. Inténtalo en un momento.", it.code, red = true)
             if (!it.isSuccessful) {
                 if (it.code == 401 && ruta != "login") olvidarSesion()
-                val msg = runCatching { JSONObject(texto).optString("error") }.getOrNull()
-                throw ApiError(if (msg.isNullOrBlank()) "Error del servidor (${it.code})." else msg, it.code)
+                val j = runCatching { JSONObject(texto) }.getOrNull()
+                val msg = j?.optString("error")
+                throw ApiError(if (msg.isNullOrBlank()) "Error del servidor (${it.code})." else msg, it.code, elegirEvento = j?.optBoolean("elegirEvento") == true)
             }
             return texto
         }
@@ -66,4 +68,5 @@ class Api(private val prefs: SharedPreferences) {
     fun get(ruta: String) = JSONObject(llamar("GET", ruta))
     fun getLista(ruta: String) = JSONArray(llamar("GET", ruta))
     fun post(ruta: String, body: JSONObject = JSONObject()) = JSONObject(llamar("POST", ruta, body))
+    fun put(ruta: String, body: JSONObject = JSONObject()) = JSONObject(llamar("PUT", ruta, body))
 }
