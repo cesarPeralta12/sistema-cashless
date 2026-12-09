@@ -277,6 +277,8 @@ function crearApp(pool, opciones = {}) {
       ...base,
       evento: fmtEvento(ev),
       moneda: ev.moneda,
+      // Clave para firmar el saldo que se graba en el chip (modo sin internet de la app). Derivada del secreto del evento.
+      chipClave: crypto.createHmac('sha256', ev.secreto).update('chip|v1').digest('hex'),
       limCobro: aUnidades(ev.lim_cobro),
       tiposInfo: tp.rows.map((r) => ({ nombre: r.nombre, tope: aUnidades(r.tope_diario), restringido: r.restringido, credito: aUnidades(r.credito),
         ipass: r.ipass_id ? { activo: r.ipass_activo !== false } : null })),
@@ -1314,7 +1316,10 @@ function crearApp(pool, opciones = {}) {
     abierto(req);
     const cod = normCod(req.params.cod), E = evId(req);
     if (!req.ev.ipass_id) throw new Fallo(409, 'Este evento no está enlazado con iPass: activa la manilla sin entrada.');
-    const leido = String(req.body.entrada ?? '').trim();
+    // El QR de iPass trae un token firmado «TK1.<código>.<firma>»: se consulta por el código del medio.
+    let leido = String(req.body.entrada ?? '').trim();
+    const tk = /^TK1\.([^.]+)\./.exec(leido);
+    if (tk) leido = tk[1];
     if (!leido || leido.length > 300) throw new Fallo(400, 'Lee o escribe el código de la entrada.');
     const r = await pedirIpass(`/api/integracion/cashless/entradas/${encodeURIComponent(leido)}?evento=${encodeURIComponent(req.ev.ipass_id)}`);
     const b = r.body || {};
@@ -1522,7 +1527,10 @@ function crearApp(pool, opciones = {}) {
       await puntoPara(c, req, punto, ['venta'], 'venta');
       const m = await manillaPara(c, E, cod);
       if (m.est !== 'Activa') throw new Fallo(409, `Manilla #${cod} ${m.est.toLowerCase()}.`);
-      if (Number(m.saldo) < monto) throw new Fallo(409, `Saldo insuficiente. Saldo: ${aUnidades(m.saldo)}.`);
+      // Un cobro hecho sin internet ya se validó contra el saldo firmado del chip: se acepta aunque el servidor aún no
+      // tenga recargas de otros equipos que siguen sin sincronizar.
+      const offline = req.body.offline === true;
+      if (!offline && Number(m.saldo) < monto) throw new Fallo(409, `Saldo insuficiente. Saldo: ${aUnidades(m.saldo)}.`);
       // Límites configurables: monto máximo por cobro, productos restringidos y tope diario por tipo de cliente.
       const zona = (await c.query('SELECT zona FROM config WHERE id = 1')).rows[0].zona;
       const lim = Number(req.ev.lim_cobro);
