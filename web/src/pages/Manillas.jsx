@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Ban, Link2, RefreshCw, Search, Tag, Ticket, Unlock, UserPlus } from 'lucide-react';
+import { Ban, FileUp, Link2, RefreshCw, Search, Ticket, Unlock, UserPlus } from 'lucide-react';
 import { post } from '../api.js';
 import { useApp } from '../store.jsx';
 import { Estado, FilaVacia, Head, Msg, Panel, useMsg } from '../ui.jsx';
@@ -7,26 +7,23 @@ import { CodLink, Confirmar } from '../modales.jsx';
 import { norm } from '../util.js';
 
 export default function Manillas() {
-  const { D, money, accion, setModal, toast } = useApp();
-  const [desde, setDesde] = useState(''), [cant, setCant] = useState('');
-  const [mReg, , regCorrer] = useMsg();
+  const { D, money, accion, setModal } = useApp();
   const [cod, setCod] = useState(''), [cli, setCli] = useState(''), [doc, setDoc] = useState(''), [tel, setTel] = useState(''), [tipo, setTipo] = useState('');
   const [mAs, , asCorrer] = useMsg();
   const [modo, setModo] = useState('canje'), [entrada, setEntrada] = useState('');
   const conIpass = !!D.evento?.ipass;
-  const canjeando = conIpass && modo === 'canje';
+  // Canje con entrada: por iPass o contra la lista de entradas cargada por Excel (ticketera externa o propias).
+  const hayEntradas = conIpass || (D.entradas?.total || 0) > 0;
+  const canjeando = hayEntradas && modo === 'canje';
   const [q, setQ] = useState(''), [est, setEst] = useState('');
 
   const todas = Object.values(D.manillas);
   const ql = q.toLowerCase();
   const L = todas.filter((m) => (!est || m.est === est) && (!q || m.cod.includes(q) || (m.cli || '').toLowerCase().includes(ql) || (m.doc || '').toLowerCase().includes(ql) || (m.tel || '').includes(q)));
-  const tipoSel = D.tipos.includes(tipo) ? tipo : D.tipos[0] || '';
+  // Vacío = se usa el tipo que la manilla trae del Excel.
+  const tipoSel = D.tipos.includes(tipo) ? tipo : '';
   const cuenta = (e) => todas.filter((m) => m.est === e).length;
 
-  const registrar = async (e) => {
-    e.preventDefault();
-    await regCorrer(() => post('manillas/registrar', { desde, cantidad: cant }), (r) => `✓ ${r.creadas} manillas registradas (#${r.desde} a #${r.hasta}).`);
-  };
   const activar = async (e) => {
     e.preventDefault();
     const k = norm(cod);
@@ -55,11 +52,11 @@ export default function Manillas() {
           .map(([a, b]) => <div className="kpi" key={a}><span>{a}</span><b>{b.toLocaleString('es-BO')}</b></div>)}
       </div>
       <div className="grid g2" style={{ marginBottom: 16 }}>
-        <Panel titulo={canjeando ? 'Canjear entrada iPass' : 'Activar manilla'} icono={canjeando ? Ticket : UserPlus}
-          sub={canjeando ? 'Lee el QR de la entrada: iPass la confirma y la manilla queda a nombre del titular.' : 'Asigna una manilla disponible a un cliente.'}>
-          {conIpass && (
+        <Panel titulo={canjeando ? (conIpass ? 'Canjear entrada iPass' : 'Canjear entrada') : 'Activar manilla'} icono={canjeando ? Ticket : UserPlus}
+          sub={canjeando ? (conIpass ? 'Lee el QR de la entrada: iPass la confirma y la manilla queda a nombre del titular.' : 'Lee el QR de la entrada: se valida contra la lista cargada y se usa una sola vez.') : 'Asigna una manilla disponible a un cliente.'}>
+          {hayEntradas && (
             <div className="seg" role="tablist" style={{ marginBottom: 12 }}>
-              <button type="button" role="tab" aria-selected={modo === 'canje'} onClick={() => setModo('canje')}><Link2 />Con entrada iPass</button>
+              <button type="button" role="tab" aria-selected={modo === 'canje'} onClick={() => setModo('canje')}><Link2 />{conIpass ? 'Con entrada iPass' : 'Con entrada'}</button>
               <button type="button" role="tab" aria-selected={modo === 'manual'} onClick={() => setModo('manual')}><UserPlus />Sin entrada</button>
             </div>
           )}
@@ -76,7 +73,8 @@ export default function Manillas() {
               <div><label htmlFor="as-cod">Código</label><input id="as-cod" className="mono" value={cod} onChange={(e) => setCod(e.target.value)} placeholder="000001" autoComplete="off" inputMode="numeric" /></div>
               <div><label htmlFor="as-tipo">Tipo de cliente</label>
                 <select id="as-tipo" value={tipoSel} onChange={(e) => setTipo(e.target.value)}>
-                  {D.tipos.length ? D.tipos.map((t) => <option key={t}>{t}</option>) : <option value="">Sin tipo</option>}
+                  <option value="">El de la manilla</option>
+                  {D.tipos.map((t) => <option key={t}>{t}</option>)}
                 </select></div>
             </div>
             <div><label htmlFor="as-cli">Nombre del cliente (opcional)</label><input id="as-cli" value={cli} onChange={(e) => setCli(e.target.value)} autoComplete="off" maxLength={80} /></div>
@@ -89,16 +87,25 @@ export default function Manillas() {
           </form>
           )}
         </Panel>
-        <Panel titulo="Registrar manillas" icono={Tag} sub="Carga un rango de códigos nuevos al sistema.">
-          <form className="form" onSubmit={registrar}>
-            <div className="row">
-              <div><label htmlFor="reg-d">Desde el código</label><input id="reg-d" type="number" min="1" value={desde} onChange={(e) => setDesde(e.target.value)} placeholder="1" /></div>
-              <div><label htmlFor="reg-c">Cantidad</label><input id="reg-c" type="number" min="1" max="5000" value={cant} onChange={(e) => setCant(e.target.value)} placeholder="100" /></div>
-            </div>
-            <button className="btn primary" disabled={!desde || !cant}>Registrar</button>
-            <Msg m={mReg} />
-          </form>
+        <Panel titulo="Cargar manillas desde Excel" icono={FileUp} sub="Sube el Excel de cada caja: código impreso, chip y tipo. Cada archivo se suma a lo ya cargado.">
+          <div className="form">
+            <ol className="muted" style={{ margin: 0, paddingLeft: 18 }}>
+              <li>Descarga la <a href="/api/plantilla-manillas">plantilla de Excel</a> (columnas Código, Chip y Tipo).</li>
+              <li>Súbela y revisa la vista previa.</li>
+              <li>Confirma: se cargan todas o ninguna.</li>
+            </ol>
+            <button type="button" className="btn primary" onClick={() => setModal(<ImportarExcel {...MANILLAS} />)}><FileUp />Subir Excel</button>
+          </div>
         </Panel>
+        {!conIpass && (
+          <Panel titulo="Entradas para canjear" icono={Ticket} sub="Evento sin iPass: carga los códigos de las entradas (de otra ticketera o propias) para canjearlas por manilla.">
+            <div className="form">
+              {D.entradas?.total > 0 && <div className="msg info">{D.entradas.total.toLocaleString('es-BO')} entradas cargadas · {D.entradas.canjeadas.toLocaleString('es-BO')} canjeadas.</div>}
+              <div className="muted">Descarga la <a href="/api/plantilla-entradas">plantilla de entradas</a> (Código, Tipo y Titular). Cada archivo se suma.</div>
+              <button type="button" className="btn" onClick={() => setModal(<ImportarExcel {...ENTRADAS} />)}><FileUp />Subir Excel de entradas</button>
+            </div>
+          </Panel>
+        )}
       </div>
 
       <section className="panel flush">
@@ -121,11 +128,11 @@ export default function Manillas() {
           <table>
             <thead><tr><th>Manilla</th><th>Cliente</th><th>Tipo</th><th className="num">Saldo</th><th>Estado</th><th /></tr></thead>
             <tbody>
-              {!todas.length ? <FilaVacia cols={6} titulo="No hay manillas registradas" texto="Registra un rango de códigos para empezar." />
+              {!todas.length ? <FilaVacia cols={6} titulo="No hay manillas registradas" texto="Carga el Excel de tus manillas para empezar." />
                 : !L.length ? <FilaVacia cols={6} titulo="Sin resultados" />
                   : L.slice(0, 100).map((m) => (
                     <tr key={m.cod}>
-                      <td><CodLink cod={m.cod} /></td><td>{m.cli || '—'}{m.doc && <><br /><small className="muted">{m.doc}</small></>}</td><td>{m.tipo || '—'}</td>
+                      <td><CodLink cod={m.cod} />{(m.chip || m.lote) && <><br /><small className="muted mono">{[m.chip, m.lote].filter(Boolean).join(' · ')}</small></>}</td><td>{m.cli || '—'}{m.doc && <><br /><small className="muted">{m.doc}</small></>}</td><td>{m.tipo || '—'}</td>
                       <td className="num">{money(m.saldo)}{m.cortesia > 0 && <><br /><small className="muted">{money(m.cortesia)} crédito</small></>}</td><td><Estado e={m.est} /></td>
                       <td><div className="acts">
                         {m.est === 'Activa' && <button className="btn sm danger" onClick={() => accion(() => post(`manillas/${m.cod}/bloquear`), { ok: `Manilla #${m.cod} bloqueada` }).catch(() => {})}><Ban />Bloquear</button>}
@@ -141,5 +148,71 @@ export default function Manillas() {
         </div>
       </section>
     </>
+  );
+}
+
+const MANILLAS = { ruta: 'manillas/importar', titulo: 'Cargar manillas desde Excel', que: 'manillas', cols: [['cod', 'Código', 'mono'], ['chip', 'Chip', 'mono'], ['tipo', 'Tipo']] };
+const ENTRADAS = { ruta: 'entradas/importar', titulo: 'Cargar entradas desde Excel', que: 'entradas', cols: [['codigo', 'Código', 'mono'], ['tipo', 'Tipo'], ['titular', 'Titular']] };
+
+// Carga por Excel (manillas o entradas): vista previa con errores por fila y alta todo o nada.
+function ImportarExcel({ ruta, titulo, que, cols }) {
+  const { cargar, setModal } = useApp();
+  const [archivo, setArchivo] = useState(null), [nombre, setNombre] = useState('');
+  const [R, setR] = useState(null), [err, setErr] = useState(''), [busy, setBusy] = useState(false);
+  const leerArchivo = (f) => {
+    if (!f) return;
+    if (!/\.xlsx$/i.test(f.name)) { setErr('Sube un archivo .xlsx (Excel).'); return; }
+    if (f.size > 10 * 1024 * 1024) { setErr('El archivo pesa más de 10 MB.'); return; }
+    const rd = new FileReader();
+    rd.onload = () => { setArchivo(String(rd.result).split(',')[1]); setNombre(f.name); setR(null); setErr(''); };
+    rd.readAsDataURL(f);
+  };
+  const enviar = async (confirmar) => {
+    setBusy(true); setErr('');
+    try {
+      const r = await post(ruta, { archivo, confirmar, lote: nombre.replace(/\.xlsx$/i, '') });
+      setR(r);
+      if (r.creadas) await cargar();
+    } catch (z) { setErr(z.message); }
+    setBusy(false);
+  };
+  return (
+    <div className="dialog" style={{ maxWidth: 720, width: '100%' }}>
+      <header><div><h4>{titulo}</h4><div className="muted">Se suman a las {que} ya cargadas en este evento.</div></div></header>
+      <div className="body form">
+        {!R?.creadas && (
+          <>
+            <div className="row">
+              <div><label htmlFor="im-m">Archivo .xlsx</label><input id="im-m" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(e) => leerArchivo(e.target.files[0])} /></div>
+              <button type="button" className="btn" disabled={!archivo || busy} onClick={() => enviar(false)}>Vista previa</button>
+            </div>
+            {nombre && <small className="muted">{nombre}</small>}
+          </>
+        )}
+        {R && (
+          <>
+            {R.creadas ? <div className="msg ok">✓ {R.creadas.toLocaleString('es-BO')} {que} cargadas.</div>
+              : R.conError ? <div className="msg err">{R.conError} fila(s) con error. Corrige el Excel y vuelve a subirlo: no se cargó nada.</div>
+                : <div className="msg info">{R.total.toLocaleString('es-BO')} {que} listas para cargar.</div>}
+            {R.tiposNuevos?.length > 0 && <div className="msg info">Se crearán los tipos de cliente: {R.tiposNuevos.join(', ')}. Después ponles límites y puertas en Configuración.</div>}
+            <div className="tbl" style={{ maxHeight: 300, overflow: 'auto' }}><table>
+              <thead><tr><th>Fila</th>{cols.map(([k, l]) => <th key={k}>{l}</th>)}<th>Estado</th></tr></thead>
+              <tbody>{R.filas.map((f) => (
+                <tr key={f.fila}>
+                  <td className="muted">{f.fila}</td>{cols.map(([k, , c]) => <td key={k} className={c}>{f[k] || '—'}</td>)}
+                  <td>{f.errores.length ? <span className="pill bad">{f.errores.join(' · ')}</span> : <span className="pill ok">OK</span>}</td>
+                </tr>
+              ))}</tbody>
+            </table></div>
+            {R.total > R.filas.length && <small className="muted">Mostrando {R.filas.length} de {R.total.toLocaleString('es-BO')} filas.</small>}
+          </>
+        )}
+        {err && <div className="msg err">{err}</div>}
+      </div>
+      <footer>
+        <button type="button" className="btn" onClick={() => setModal(null)}>{R?.creadas ? 'Cerrar' : 'Cancelar'}</button>
+        {!R?.creadas && <button type="button" className="btn primary" disabled={!R || R.conError > 0 || busy} onClick={() => enviar(true)}>Cargar {R && !R.conError ? R.total.toLocaleString('es-BO') : ''} {que}</button>}
+      </footer>
+    </div>
   );
 }

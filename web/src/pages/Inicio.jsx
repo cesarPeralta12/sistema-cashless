@@ -38,6 +38,12 @@ export default function Inicio() {
 
       <EventoBar />
 
+      {(D.puertas || []).length > 0 && (D.tiposInfo || []).some((t) => !(t.puertas || []).length) && (
+        <div className="msg err" style={{ marginBottom: 16 }}>
+          Hay tipos de cliente sin puerta asignada: {(D.tiposInfo || []).filter((t) => !(t.puertas || []).length).map((t) => t.nombre).join(', ')}. Asígnalas en Configuración → Puertas y accesos.
+        </div>
+      )}
+
       {bajos.length > 0 && (
         <Panel titulo={`Stock bajo · ${bajos.length} producto${bajos.length === 1 ? '' : 's'}`} icono={PackageX} sub="Repón o ajusta el stock en Configuración → Puntos y productos." className="stock-alerta">
           <div className="chips">{bajos.map((x) => <span key={x.id} className={'pill ' + (x.stock === 0 ? 'bad' : 'warn')}>{x.nombre} · {x.punto} · {x.stock === 0 ? 'agotado' : 'quedan ' + x.stock}</span>)}</div>

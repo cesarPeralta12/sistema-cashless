@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { CalendarCog, Database, Download, FileUp, Hourglass, KeyRound, Link2, Palette, Pencil, Plus, RefreshCw, Settings2, ShieldAlert, Store, Tags, Trash2, Users, Wallet } from 'lucide-react';
+import { CalendarCog, Database, DoorOpen, Download, FileUp, Hourglass, KeyRound, Link2, Palette, Pencil, Plus, RefreshCw, Settings2, ShieldAlert, Store, Tags, Trash2, Users, Wallet } from 'lucide-react';
 import { del, get, post, put } from '../api.js';
 import { useApp } from '../store.jsx';
 import { Clave, FilaVacia, Icono, Msg, Panel, useMsg, Head } from '../ui.jsx';
@@ -457,6 +457,71 @@ function Tipos() {
   );
 }
 
+/* ---------- puertas y accesos ---------- */
+function FilaAcceso({ t, puertas }) {
+  const { accion } = useApp();
+  const [sel, setSel] = useState(t.puertas || []), [ing, setIng] = useState(t.ingresos ? String(t.ingresos) : '');
+  const [dias, setDias] = useState(t.dias || []), [dia, setDia] = useState('');
+  const igual = (a, b) => [...a].sort().join('|') === [...b].sort().join('|');
+  const cambio = !igual(sel, t.puertas || []) || !igual(dias, t.dias || []) || (+ing || 0) !== (t.ingresos || 0);
+  const fecha = (d) => new Date(d + 'T12:00:00').toLocaleDateString('es-BO', { weekday: 'short', day: '2-digit', month: '2-digit' });
+  const tocar = (p) => setSel((x) => (x.includes(p) ? x.filter((y) => y !== p) : [...x, p]));
+  return (
+    <tr>
+      <td><strong>{t.nombre}</strong>{t.ipass && <> <span className="pill ok">iPass</span></>}</td>
+      <td>{puertas.length ? <div className="acts" style={{ flexWrap: 'wrap', justifyContent: 'flex-start' }}>
+        {puertas.map((p) => <label key={p} className="chk"><input type="checkbox" checked={sel.includes(p)} onChange={() => tocar(p)} />{p}</label>)}
+      </div> : <span className="muted">Crea las puertas primero</span>}</td>
+      <td><div className="acts" style={{ flexWrap: 'wrap', justifyContent: 'flex-start' }}>
+        {dias.map((d) => <button key={d} type="button" className="pill ok" title="Quitar este día" onClick={() => setDias((x) => x.filter((y) => y !== d))}>{fecha(d)} ✕</button>)}
+        <input className="mini-in" type="date" value={dia} onChange={(e) => setDia(e.target.value)} aria-label={'Agregar día de ' + t.nombre} />
+        <button type="button" className="btn sm" disabled={!dia || dias.includes(dia)} onClick={() => { setDias((x) => [...x, dia].sort()); setDia(''); }}><Plus /></button>
+        {!dias.length && <small className="muted">Todos los días</small>}
+      </div></td>
+      <td><input className="mini-in" type="number" min="0" max="1000" step="1" value={ing} onChange={(e) => setIng(e.target.value)} placeholder="Sin límite" aria-label={'Ingresos permitidos de ' + t.nombre} /></td>
+      <td><button className="btn sm primary" disabled={!cambio} onClick={() => accion(() => put(`tipos/${enc(t.nombre)}/accesos`, { puertas: sel, ingresos: +ing || 0, dias }), { ok: `Accesos de ${t.nombre} guardados` }).catch(() => {})}>Guardar</button></td>
+    </tr>
+  );
+}
+
+function Puertas() {
+  const { D, accion, setModal } = useApp();
+  const [nom, setNom] = useState('');
+  const puertas = D.puertas || [];
+  const sinPuerta = puertas.length ? (D.tiposInfo || []).filter((t) => !(t.puertas || []).length).map((t) => t.nombre) : [];
+  return (
+    <div className="grid g-side">
+      <section className="panel flush">
+        <div className="ph"><h3>Accesos por tipo de cliente</h3></div>
+        <p className="muted" style={{ margin: '-6px 20px 12px', fontSize: 13.5 }}>Marca por qué puertas entra cada tipo de manilla. Días válidos: en qué fechas sirve la manilla (sin días = todos). Ingresos permitidos: cuántas veces puede entrar en total (p. ej. 4 en un festival de 4 días); vacío = sin límite. Esta información se graba en la manilla y la usa la app de control.{D.evento?.ipass && ' Si agregaste un tipo que no existe en iPass (p. ej. Menores), asígnale aquí sus puertas.'}</p>
+        {sinPuerta.length > 0 && <div className="msg err" style={{ margin: '0 20px 12px' }}>Sin puerta asignada: {sinPuerta.join(', ')}. Esas manillas no podrán entrar por ninguna puerta.</div>}
+        <div className="tbl"><table>
+          <thead><tr><th>Tipo</th><th>Puertas</th><th>Días válidos</th><th>Ingresos permitidos</th><th /></tr></thead>
+          <tbody>{(D.tiposInfo || []).length ? D.tiposInfo.map((t) => <FilaAcceso key={t.nombre + (t.puertas || []).join('|') + (t.dias || []).join('|') + t.ingresos + puertas.join('|')} t={t} puertas={puertas} />)
+            : <FilaVacia cols={5} titulo="Sin tipos de cliente" texto="Créalos en «Tipos y límites» o cárgalos con el Excel de manillas." />}</tbody>
+        </table></div>
+      </section>
+      <Panel titulo="Puertas del evento" icono={DoorOpen} sub="Ej.: Puerta Norte, Puerta Oeste, Ingreso VIP.">
+        <form className="row" onSubmit={async (e) => { e.preventDefault(); if (!nom.trim()) return; try { await accion(() => post('puertas', { nombre: nom }), { ok: 'Puerta agregada' }); setNom(''); } catch { /* aviso */ } }}>
+          <div><input value={nom} onChange={(e) => setNom(e.target.value)} placeholder="Nombre de la puerta" aria-label="Nueva puerta" maxLength={40} /></div>
+          <button className="btn primary"><Plus />Agregar</button>
+        </form>
+        <div className="stack" style={{ marginTop: 12, gap: 6 }}>
+          {puertas.length ? puertas.map((p) => (
+            <div key={p} className="row" style={{ alignItems: 'center' }}>
+              <div><DoorOpen style={{ width: 16, verticalAlign: -3 }} /> {p}</div>
+              <div className="acts">
+                <button className="btn sm" aria-label={'Renombrar ' + p} onClick={() => setModal(<Confirmar titulo={`Renombrar ${p}`} campo={{ label: 'Nuevo nombre' }} boton="Guardar" onSi={(v) => accion(() => put(`puertas/${enc(p)}`, { nombre: v }), { ok: 'Puerta renombrada', silencio: true })} />)}><Pencil /></button>
+                <button className="btn sm danger" aria-label={'Quitar ' + p} onClick={() => accion(() => del(`puertas/${enc(p)}`), { ok: 'Puerta quitada' }).catch(() => {})}><Trash2 /></button>
+              </div>
+            </div>
+          )) : <span className="muted">Todavía no hay puertas.</span>}
+        </div>
+      </Panel>
+    </div>
+  );
+}
+
 /* ---------- métodos ---------- */
 function Metodos() {
   const { D, accion } = useApp();
@@ -597,7 +662,7 @@ function General() {
 
 const TABS = [
   ['puntos', 'Puntos y productos', Store, Puntos], ['usuarios', 'Usuarios y permisos', Users, Usuarios],
-  ['tipos', 'Tipos y límites', Tags, Tipos], ['metodos', 'Métodos de recarga', Wallet, Metodos],
+  ['tipos', 'Tipos y límites', Tags, Tipos], ['puertas', 'Puertas y accesos', DoorOpen, Puertas], ['metodos', 'Métodos de recarga', Wallet, Metodos],
   ['marca', 'Marca', Palette, Marca], ['general', 'General y datos', Settings2, General],
 ];
 export default function Config() {

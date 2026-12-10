@@ -27,7 +27,8 @@ export default function Cobro() {
 
   const P = misPuntos(D, yo, 'venta');
   const pt = P.includes(punto) ? punto : P[0] || '';
-  const lista = D.productos.filter((x) => x.punto === pt);
+  // Agotados no se ofrecen: vuelven a aparecer al reponer stock.
+  const lista = D.productos.filter((x) => x.punto === pt && x.stock !== 0);
   const conProd = lista.length > 0 && !libre;
   const total = conProd ? r2(Object.entries(items).reduce((a, [id, n]) => a + (lista.find((x) => x.id === +id)?.precio || 0) * n, 0)) : +monto || 0;
 

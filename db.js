@@ -287,6 +287,29 @@ ALTER TABLE productos ADD COLUMN IF NOT EXISTS stock_min INTEGER;
 ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS doc TEXT NOT NULL DEFAULT '';
 ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS tel TEXT NOT NULL DEFAULT '';
 ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS equipo TEXT NOT NULL DEFAULT '';
+-- Manillas cargadas desde Excel: archivo o caja de la que vienen.
+ALTER TABLE manillas ADD COLUMN IF NOT EXISTS lote TEXT NOT NULL DEFAULT '';
+-- Puertas de ingreso del evento y, por tipo de cliente, por qué puertas entra y cuántos ingresos tiene (0 = sin límite).
+CREATE TABLE IF NOT EXISTS puertas (
+  evento_id BIGINT NOT NULL REFERENCES eventos(id) ON DELETE CASCADE,
+  nombre    TEXT NOT NULL,
+  creado    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (evento_id, nombre)
+);
+ALTER TABLE tipos ADD COLUMN IF NOT EXISTS puertas TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE tipos ADD COLUMN IF NOT EXISTS ingresos INT NOT NULL DEFAULT 0 CHECK (ingresos >= 0);
+-- Días en que vale cada tipo (fechas AAAA-MM-DD); vacío = todos los días del evento.
+ALTER TABLE tipos ADD COLUMN IF NOT EXISTS dias TEXT[] NOT NULL DEFAULT '{}';
+-- Entradas de una ticketera externa o propias (Excel): se canjean por manilla en eventos sin iPass.
+CREATE TABLE IF NOT EXISTS entradas (
+  evento_id BIGINT NOT NULL REFERENCES eventos(id) ON DELETE CASCADE,
+  codigo    TEXT NOT NULL,
+  tipo      TEXT NOT NULL DEFAULT '',
+  titular   TEXT NOT NULL DEFAULT '',
+  lote      TEXT NOT NULL DEFAULT '',
+  creado    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (evento_id, codigo)
+);
 `;
 
 async function prepararBase(pool) {

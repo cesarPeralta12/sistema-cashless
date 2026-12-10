@@ -262,9 +262,9 @@ function crearApp(pool, opciones = {}) {
           COALESCE(array_agg(pu.usuario_id) FILTER (WHERE pu.usuario_id IS NOT NULL), '{}') AS operadores
         FROM puntos p LEFT JOIN puntos_usuarios pu ON pu.evento_id = p.evento_id AND pu.punto = p.nombre
         WHERE p.evento_id = $1 GROUP BY p.evento_id, p.nombre ORDER BY p.creado`, [E]),
-      pool.query('SELECT nombre, tope_diario, restringido, credito, ipass_id, ipass_activo FROM tipos WHERE evento_id = $1 ORDER BY creado', [E]),
+      pool.query('SELECT nombre, tope_diario, restringido, credito, ipass_id, ipass_activo, puertas, ingresos, dias FROM tipos WHERE evento_id = $1 ORDER BY creado', [E]),
       pool.query('SELECT nombre FROM metodos WHERE evento_id = $1 ORDER BY creado', [E]),
-      solo ? { rows: [] } : pool.query('SELECT cod, est, cli, doc, tel, tipo, saldo, cortesia, chip, entrada FROM manillas WHERE evento_id = $1 ORDER BY cod', [E]),
+      solo ? { rows: [] } : pool.query('SELECT cod, est, cli, doc, tel, tipo, saldo, cortesia, chip, entrada, lote FROM manillas WHERE evento_id = $1 ORDER BY cod', [E]),
       pool.query(`SELECT id, t, tipo, cod, monto, cort, punto, op, met, anula, motivo, turno_id, detalle FROM movimientos
         WHERE evento_id = $1 ${solo ? 'AND op = $2' : ''} ORDER BY id DESC LIMIT ${solo ? 50 : 2000}`, solo ? [E, yo.nombre] : [E]),
       pool.query('SELECT id, punto, nombre, precio, restringido, stock, stock_min FROM productos WHERE evento_id = $1 ORDER BY punto, creado, id', [E]),
@@ -280,7 +280,10 @@ function crearApp(pool, opciones = {}) {
       // Clave para firmar el saldo que se graba en el chip (modo sin internet de la app). Derivada del secreto del evento.
       chipClave: crypto.createHmac('sha256', ev.secreto).update('chip|v1').digest('hex'),
       limCobro: aUnidades(ev.lim_cobro),
-      tiposInfo: tp.rows.map((r) => ({ nombre: r.nombre, tope: aUnidades(r.tope_diario), restringido: r.restringido, credito: aUnidades(r.credito),
+      puertas: (await pool.query('SELECT nombre FROM puertas WHERE evento_id = $1 ORDER BY creado', [E])).rows.map((r) => r.nombre),
+      entradas: solo ? null : (await pool.query(`SELECT count(*)::int AS total, count(m.cod)::int AS canjeadas FROM entradas e
+        LEFT JOIN manillas m ON m.evento_id = e.evento_id AND m.entrada = e.codigo WHERE e.evento_id = $1`, [E])).rows[0],
+      tiposInfo: tp.rows.map((r) => ({ nombre: r.nombre, tope: aUnidades(r.tope_diario), restringido: r.restringido, credito: aUnidades(r.credito), puertas: r.puertas, ingresos: r.ingresos, dias: r.dias,
         ipass: r.ipass_id ? { activo: r.ipass_activo !== false } : null })),
       pol: { devolver: ev.pol_devolver, mantener: ev.pol_mantener, cerrar: ev.pol_cerrar },
       puntos: pt.rows.map((r) => r.nombre),
@@ -954,8 +957,8 @@ function crearApp(pool, opciones = {}) {
     const r = await pool.query('SELECT 1 FROM tipos WHERE evento_id = $1 AND nombre = $2 AND ipass_id IS NOT NULL', [E, nombre]);
     if (r.rowCount) throw new Fallo(409, 'Este tipo viene de iPass: el nombre se cambia en iPass y no se puede quitar aquí.');
   }
-  const ETIQ = { puntos: 'punto de consumo', tipos: 'tipo de cliente', metodos: 'método de recarga' };
-  for (const [ruta, tabla, campo] of [['puntos', 'puntos', 'El nombre del punto'], ['tipos', 'tipos', 'El tipo'], ['metodos', 'metodos', 'El método']]) {
+  const ETIQ = { puntos: 'punto de consumo', tipos: 'tipo de cliente', metodos: 'método de recarga', puertas: 'puerta' };
+  for (const [ruta, tabla, campo] of [['puntos', 'puntos', 'El nombre del punto'], ['tipos', 'tipos', 'El tipo'], ['metodos', 'metodos', 'El método'], ['puertas', 'puertas', 'El nombre de la puerta']]) {
     app.post(`/api/${ruta}`, puede('configurar'), h(async (req, res) => {
       const nombre = texto(req.body.nombre, campo, 40);
       const r = await pool.query(`INSERT INTO ${tabla} (evento_id, nombre) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [evId(req), nombre]);
@@ -974,6 +977,8 @@ function crearApp(pool, opciones = {}) {
           if (!r.rowCount) throw new Fallo(404, 'No encontrado.');
           // Las manillas guardan el nombre del tipo: se actualizan para que conserven sus límites.
           if (tabla === 'tipos') await c.query('UPDATE manillas SET tipo = $3 WHERE evento_id = $1 AND tipo = $2', [E, viejo, nuevo]);
+          // Los tipos guardan los nombres de sus puertas.
+          if (tabla === 'puertas') await c.query('UPDATE tipos SET puertas = array_replace(puertas, $2, $3) WHERE evento_id = $1', [E, viejo, nuevo]);
         });
       } catch (e) {
         if (e.code === '23505') throw new Fallo(409, 'Ya existe otro con ese nombre.');
@@ -985,6 +990,7 @@ function crearApp(pool, opciones = {}) {
     app.delete(`/api/${ruta}/:nombre`, puede('configurar'), h(async (req, res) => {
       if (tabla === 'tipos') await tipoNoIpass(evId(req), req.params.nombre);
       const r = await pool.query(`DELETE FROM ${tabla} WHERE evento_id = $1 AND nombre = $2`, [evId(req), req.params.nombre]);
+      if (r.rowCount && tabla === 'puertas') await pool.query('UPDATE tipos SET puertas = array_remove(puertas, $2) WHERE evento_id = $1', [evId(req), req.params.nombre]);
       if (r.rowCount) await aud(req, `Quitó ${ETIQ[ruta]}`, req.params.nombre);
       res.json({ ok: true });
     }));
@@ -1047,6 +1053,23 @@ function crearApp(pool, opciones = {}) {
       [evId(req), req.params.nombre, tope, restringido, credito]);
     if (!r.rowCount) throw new Fallo(404, 'Tipo de cliente no encontrado.');
     await aud(req, 'Cambió reglas de tipo de cliente', `${req.params.nombre} · tope diario: ${tope ? aUnidades(tope) : 'sin límite'} · ${restringido ? 'con' : 'sin'} restricción de productos · crédito incluido: ${aUnidades(r.rows[0].credito)}`);
+    res.json({ ok: true });
+  }));
+
+  // Accesos por tipo de cliente: puertas por las que entra e ingresos permitidos (p. ej. 4 en un festival de 4 días; 0 = sin límite).
+  app.put('/api/tipos/:nombre/accesos', puede('configurar'), h(async (req, res) => {
+    const E = evId(req);
+    const pedidas = Array.isArray(req.body.puertas) ? [...new Set(req.body.puertas.map(String))] : [];
+    const validas = (await pool.query('SELECT nombre FROM puertas WHERE evento_id = $1', [E])).rows.map((p) => p.nombre);
+    const malas = pedidas.filter((p) => !validas.includes(p));
+    if (malas.length) throw new Fallo(400, `Esa puerta no existe: ${malas.join(', ')}.`);
+    const ing = Math.floor(Number(req.body.ingresos || 0));
+    if (!(ing >= 0) || ing > 1000) throw new Fallo(400, 'Ingresos permitidos: un número entre 0 (sin límite) y 1000.');
+    const dias = Array.isArray(req.body.dias) ? [...new Set(req.body.dias.map(String))].sort() : [];
+    if (dias.length > 60 || dias.some((d) => !/^\d{4}-\d{2}-\d{2}$/.test(d) || isNaN(Date.parse(d)))) throw new Fallo(400, 'Días no válidos (usa fechas AAAA-MM-DD).');
+    const r = await pool.query('UPDATE tipos SET puertas = $3, ingresos = $4, dias = $5 WHERE evento_id = $1 AND nombre = $2', [E, req.params.nombre, pedidas, ing, dias]);
+    if (!r.rowCount) throw new Fallo(404, 'Tipo de cliente no encontrado.');
+    await aud(req, 'Cambió accesos de tipo de cliente', `${req.params.nombre} · puertas: ${pedidas.join(', ') || 'ninguna'} · ingresos: ${ing || 'sin límite'} · días: ${dias.join(', ') || 'todos'}`);
     res.json({ ok: true });
   }));
 
@@ -1280,6 +1303,76 @@ function crearApp(pool, opciones = {}) {
     res.status(201).json({ creadas: r.rowCount, desde: cods[0], hasta: cods[cods.length - 1] });
   }));
 
+  // ---------- carga de manillas por Excel ----------
+  // Cada caja de manillas trae su Excel: Código* (el impreso en la manilla), Chip (número de serie NFC, opcional) y Tipo (opcional).
+  // Se pueden subir varios archivos: cada uno se suma a los anteriores. Es todo o nada por archivo.
+  const COLS_M = { cod: ['codigo', 'cod', 'manilla', 'numero', 'n', 'nro', 'codigo de manilla'], chip: ['chip', 'uid', 'serie', 'numero de serie', 'nfc', 'tag', 'id nfc'],
+    tipo: ['tipo', 'tipo de cliente', 'sector', 'seccion', 'categoria', 'acceso'] };
+  app.get('/api/plantilla-manillas', puede('manillas'), h(async (_req, res) => {
+    const buf = XLSX.escribir([
+      { nombre: 'Manillas', filas: [['Código', 'Chip', 'Tipo'], ['000001', '04A1B2C3D4E580', 'General'], ['000002', '04A1B2C3D4E581', 'VIP'], ['000003', '', 'Menores']] },
+      { nombre: 'Ayuda', filas: [['Columna', 'Qué poner'], ['Código', 'Obligatorio. El número impreso en la manilla. No puede repetirse en el evento.'],
+        ['Chip', 'Opcional. Número de serie del chip NFC (hexadecimal, viene de fábrica). Si lo pones, la app reconoce la manilla al acercarla sin vincularla a mano.'],
+        ['Tipo', 'Opcional. Tipo de cliente (General, VIP, Menores…). Si no existe en el evento, se crea. Define sus límites y por qué puertas entra.']] },
+    ]);
+    res.set('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.set('Content-Disposition', 'attachment; filename="plantilla-manillas.xlsx"');
+    res.send(buf);
+  }));
+  app.post('/api/manillas/importar', puede('manillas'), h(async (req, res) => {
+    const E = evId(req);
+    let filas;
+    try { filas = XLSX.leer(Buffer.from(String(req.body.archivo || ''), 'base64')); } catch (e) { throw new Fallo(400, 'No se pudo leer el Excel: ' + e.message); }
+    const ini = filas.findIndex((f) => f.some((v) => COLS_M.cod.includes(sinTilde(v))));
+    if (ini < 0) throw new Fallo(400, 'No encuentro la columna «Código». Usa la plantilla.');
+    const tit = filas[ini].map(sinTilde), col = {};
+    for (const [k, alias] of Object.entries(COLS_M)) { const i = tit.findIndex((t) => alias.includes(t)); if (i >= 0) col[k] = i; }
+    const datos = filas.slice(ini + 1).filter((f) => f.some((v) => String(v ?? '').trim()));
+    if (!datos.length) throw new Fallo(400, 'El Excel no tiene manillas.');
+    if (datos.length > 20000) throw new Fallo(400, 'Máximo 20.000 manillas por archivo.');
+    const lote = opcional(req.body.lote || req.body.nombre, 60);
+    const ya = await pool.query('SELECT cod, chip FROM manillas WHERE evento_id = $1', [E]);
+    const codsYa = new Set(ya.rows.map((m) => m.cod)), chipsYa = new Set(ya.rows.map((m) => m.chip).filter(Boolean));
+    const tipos = new Map((await pool.query('SELECT nombre FROM tipos WHERE evento_id = $1', [E])).rows.map((t) => [sinTilde(t.nombre), t.nombre]));
+    const nuevosTipos = new Map(), vCod = new Set(), vChip = new Set();
+    const L = datos.map((f, i) => {
+      const v = (k) => (col[k] === undefined ? '' : String(f[col[k]] ?? '').trim());
+      const errores = [];
+      let cod = '';
+      try { cod = normCod(v('cod')); } catch (e) { errores.push(v('cod') ? 'Código no válido' : 'Falta el código'); }
+      if (cod && codsYa.has(cod)) errores.push('Ya está registrada en este evento');
+      else if (cod && vCod.has(cod)) errores.push('Código repetido en el archivo');
+      if (cod) vCod.add(cod);
+      let chip = null;
+      if (v('chip')) {
+        try { chip = normChip(v('chip')); } catch { errores.push('Chip no válido (debe ser hexadecimal, 8 a 20 caracteres)'); }
+        if (chip && chipsYa.has(chip)) errores.push('Ese chip ya está en otra manilla');
+        else if (chip && vChip.has(chip)) errores.push('Chip repetido en el archivo');
+        if (chip) vChip.add(chip);
+      }
+      let tipo = '';
+      if (v('tipo')) {
+        const k = sinTilde(v('tipo'));
+        tipo = tipos.get(k) || nuevosTipos.get(k) || v('tipo').slice(0, 40);
+        if (!tipos.has(k)) nuevosTipos.set(k, tipo);
+      }
+      return { fila: ini + i + 2, cod, chip, tipo, errores };
+    });
+    const conError = L.filter((x) => x.errores.length).length;
+    const resumen = { filas: L.slice(0, 500), total: L.length, conError, tiposNuevos: [...nuevosTipos.values()] };
+    if (!req.body.confirmar || conError) return res.json({ ...resumen, creadas: 0 });
+    await tx(async (c) => {
+      for (const t of nuevosTipos.values()) await c.query('INSERT INTO tipos (evento_id, nombre) VALUES ($1, $2) ON CONFLICT DO NOTHING', [E, t]);
+      for (let i = 0; i < L.length; i += 1000) {
+        const p = L.slice(i, i + 1000);
+        await c.query(`INSERT INTO manillas (evento_id, cod, chip, tipo, lote) SELECT $1, x.cod, x.chip, x.tipo, $5
+          FROM unnest($2::text[], $3::text[], $4::text[]) AS x(cod, chip, tipo)`, [E, p.map((x) => x.cod), p.map((x) => x.chip), p.map((x) => x.tipo), lote]);
+      }
+      await aud(req, 'Importó manillas', `${L.length} manillas desde Excel${lote ? ' · ' + lote : ''}${nuevosTipos.size ? ' · tipos nuevos: ' + [...nuevosTipos.values()].join(', ') : ''}`, c);
+    });
+    res.status(201).json({ ...resumen, creadas: L.length });
+  }));
+
   // Datos del titular: nombre, documento y teléfono (todos opcionales).
   const titular = (b) => ({ cli: opcional(b.cli, 80), doc: opcional(b.doc, 30), tel: opcional(b.tel, 30) });
 
@@ -1289,6 +1382,8 @@ function crearApp(pool, opciones = {}) {
     const E = evId(req);
     const m = await manillaPara(c, E, cod);
     if (m.est !== 'Disponible') throw new Fallo(409, `La manilla #${cod} está ${m.est.toLowerCase()}.`);
+    // Si la manilla ya trae su tipo (cargado por Excel), se respeta.
+    tipo = tipo || m.tipo || '';
     let credito = 0;
     if (tipo) {
       const tp = (await c.query('SELECT credito FROM tipos WHERE evento_id = $1 AND nombre = $2', [E, tipo])).rows[0];
@@ -1315,7 +1410,7 @@ function crearApp(pool, opciones = {}) {
   app.post('/api/manillas/:cod/canjear', puede('manillas'), h(async (req, res) => {
     abierto(req);
     const cod = normCod(req.params.cod), E = evId(req);
-    if (!req.ev.ipass_id) throw new Fallo(409, 'Este evento no está enlazado con iPass: activa la manilla sin entrada.');
+    if (!req.ev.ipass_id) return res.json(await canjeLocal(req, cod));
     // El QR de iPass trae un token firmado «TK1.<código>.<firma>»: se consulta por el código del medio.
     let leido = String(req.body.entrada ?? '').trim();
     const tk = /^TK1\.([^.]+)\./.exec(leido);
@@ -1329,6 +1424,8 @@ function crearApp(pool, opciones = {}) {
     const t = { cli: opcional(b.titular?.nombre, 80), doc: opcional(b.titular?.doc, 30), tel: '' };
     const out = await tx(async (c) => {
       let tipo = opcional(req.body.tipo, 40) || null;
+      // El tipo que trae la manilla desde el Excel manda sobre el tipo de entrada de iPass.
+      if (!tipo) tipo = (await c.query('SELECT tipo FROM manillas WHERE evento_id = $1 AND cod = $2', [E, cod])).rows[0]?.tipo || null;
       if (!tipo && b.tipoEntrada) {
         const tp = await c.query('SELECT nombre FROM tipos WHERE evento_id = $1 AND lower(nombre) = lower($2)', [E, String(b.tipoEntrada)]);
         tipo = tp.rows[0]?.nombre || null;
@@ -1336,6 +1433,72 @@ function crearApp(pool, opciones = {}) {
       return { tipo, ...(await activarManilla(c, req, cod, t, tipo, entrada)) };
     });
     res.json({ cod, ...t, entrada, tipoEntrada: b.tipoEntrada || null, ...out });
+  }));
+
+  // Canje sin iPass: la entrada debe estar en la lista cargada por Excel (ticketera externa o entradas propias).
+  async function canjeLocal(req, cod) {
+    const E = evId(req);
+    const leido = String(req.body.entrada ?? '').trim();
+    if (!leido || leido.length > 300) throw new Fallo(400, 'Lee o escribe el código de la entrada.');
+    const e = (await pool.query('SELECT codigo, tipo, titular FROM entradas WHERE evento_id = $1 AND upper(codigo) = upper($2)', [E, leido])).rows[0];
+    if (!e) throw new Fallo(409, 'Entrada no válida: no está en la lista de entradas de este evento.');
+    const t = { cli: e.titular, doc: '', tel: '' };
+    const out = await tx(async (c) => {
+      let tipo = opcional(req.body.tipo, 40) || (await c.query('SELECT tipo FROM manillas WHERE evento_id = $1 AND cod = $2', [E, cod])).rows[0]?.tipo || e.tipo || '';
+      if (tipo) tipo = (await c.query('SELECT nombre FROM tipos WHERE evento_id = $1 AND lower(nombre) = lower($2)', [E, tipo])).rows[0]?.nombre || '';
+      return { tipo: tipo || null, ...(await activarManilla(c, req, cod, t, tipo, e.codigo)) };
+    });
+    return { cod, ...t, entrada: e.codigo, tipoEntrada: e.tipo || null, ...out };
+  }
+
+  // Lista de entradas por Excel (Código*, Tipo, Titular). Se suman archivo por archivo.
+  app.get('/api/plantilla-entradas', puede('manillas'), h(async (_req, res) => {
+    const buf = XLSX.escribir([
+      { nombre: 'Entradas', filas: [['Código', 'Tipo', 'Titular'], ['VT-0001', 'General', 'Juan Pérez'], ['VT-0002', 'VIP', '']] },
+      { nombre: 'Ayuda', filas: [['Columna', 'Qué poner'], ['Código', 'Obligatorio. El código o QR de la entrada (de la ticketera o propio). No puede repetirse.'],
+        ['Tipo', 'Opcional. Tipo de cliente que recibe la manilla al canjear (si la manilla no trae uno).'], ['Titular', 'Opcional. Nombre de la persona.']] },
+    ]);
+    res.set('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.set('Content-Disposition', 'attachment; filename="plantilla-entradas.xlsx"');
+    res.send(buf);
+  }));
+  app.post('/api/entradas/importar', puede('manillas'), h(async (req, res) => {
+    const E = evId(req);
+    if (req.ev.ipass_id) throw new Fallo(409, 'Este evento está enlazado con iPass: las entradas se validan en iPass.');
+    let filas;
+    try { filas = XLSX.leer(Buffer.from(String(req.body.archivo || ''), 'base64')); } catch (e) { throw new Fallo(400, 'No se pudo leer el Excel: ' + e.message); }
+    const C = { cod: ['codigo', 'cod', 'entrada', 'qr', 'codigo de entrada', 'ticket'], tipo: ['tipo', 'sector', 'seccion', 'categoria', 'tipo de entrada'], titular: ['titular', 'nombre', 'cliente', 'asistente'] };
+    const ini = filas.findIndex((f) => f.some((v) => C.cod.includes(sinTilde(v))));
+    if (ini < 0) throw new Fallo(400, 'No encuentro la columna «Código». Usa la plantilla.');
+    const tit = filas[ini].map(sinTilde), col = {};
+    for (const [k, alias] of Object.entries(C)) { const i = tit.findIndex((t) => alias.includes(t)); if (i >= 0) col[k] = i; }
+    const datos = filas.slice(ini + 1).filter((f) => f.some((v) => String(v ?? '').trim()));
+    if (!datos.length) throw new Fallo(400, 'El Excel no tiene entradas.');
+    if (datos.length > 50000) throw new Fallo(400, 'Máximo 50.000 entradas por archivo.');
+    const ya = new Set((await pool.query('SELECT upper(codigo) AS c FROM entradas WHERE evento_id = $1', [E])).rows.map((x) => x.c));
+    const vistos = new Set();
+    const L = datos.map((f, i) => {
+      const v = (k) => (col[k] === undefined ? '' : String(f[col[k]] ?? '').trim());
+      const errores = [], codigo = v('cod').slice(0, 300), k = codigo.toUpperCase();
+      if (!codigo) errores.push('Falta el código');
+      else if (ya.has(k)) errores.push('Ya está cargada');
+      else if (vistos.has(k)) errores.push('Repetida en el archivo');
+      vistos.add(k);
+      return { fila: ini + i + 2, codigo, tipo: v('tipo').slice(0, 40), titular: v('titular').slice(0, 80), errores };
+    });
+    const conError = L.filter((x) => x.errores.length).length;
+    const resumen = { filas: L.slice(0, 500), total: L.length, conError };
+    if (!req.body.confirmar || conError) return res.json({ ...resumen, creadas: 0 });
+    const lote = opcional(req.body.lote, 60);
+    await tx(async (c) => {
+      for (let i = 0; i < L.length; i += 1000) {
+        const p = L.slice(i, i + 1000);
+        await c.query(`INSERT INTO entradas (evento_id, codigo, tipo, titular, lote) SELECT $1, x.c, x.t, x.n, $5
+          FROM unnest($2::text[], $3::text[], $4::text[]) AS x(c, t, n)`, [E, p.map((x) => x.codigo), p.map((x) => x.tipo), p.map((x) => x.titular), lote]);
+      }
+      await aud(req, 'Importó entradas', `${L.length} entradas desde Excel${lote ? ' · ' + lote : ''}`, c);
+    });
+    res.status(201).json({ ...resumen, creadas: L.length });
   }));
 
   // Corregir los datos del titular (misma persona).

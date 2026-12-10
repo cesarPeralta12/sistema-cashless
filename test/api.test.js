@@ -29,7 +29,7 @@ const ipassSrv = http.createServer((req, res) => {
 const cookies = {};
 before(async () => {
   pool = crearPool(process.env.DATABASE_URL);
-  await pool.query('DROP TABLE IF EXISTS puntos_usuarios, usuarios_eventos, auditoria, productos, eventos, sesiones, turnos, movimientos, manillas, puntos, tipos, metodos, usuarios, config CASCADE');
+  await pool.query('DROP TABLE IF EXISTS entradas, puertas, puntos_usuarios, usuarios_eventos, auditoria, productos, eventos, sesiones, turnos, movimientos, manillas, puntos, tipos, metodos, usuarios, config CASCADE');
   await prepararBase(pool);
   await new Promise((r) => ipassSrv.listen(0, r));
   const app = crearApp(pool, { ipass: { url: `http://127.0.0.1:${ipassSrv.address().port}`, secreto: SECRETO } });
@@ -991,4 +991,76 @@ test('operadores desde Excel: vista previa, errores y alta todo o nada', async (
   // Con el PIN generado puede entrar.
   const l = await fetch(base + 'login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ usuario: u.id, clave: pep.clave }) });
   assert.equal(l.status, 200);
+});
+
+test('manillas desde Excel: código, chip y tipo; los archivos se suman', async () => {
+  const XLSX = require('../xlsx');
+  const archivo = (filas) => XLSX.escribir([{ nombre: 'Manillas', filas }]).toString('base64');
+  const plantilla = await fetch(base + 'plantilla-manillas', { headers: { Cookie: cookies.u1 } });
+  assert.equal(plantilla.status, 200);
+  const ev = (await api('POST', 'eventos', { nombre: 'Excel manillas' })).body;
+  assert.equal((await api('POST', 'sesion/evento', { id: ev.id })).status, 200);
+  // Errores: código repetido y chip inválido. No se carga nada.
+  const malo = await api('POST', 'manillas/importar', { archivo: archivo([['Código', 'Chip', 'Tipo'], ['A100', '04AABBCCDD', 'VIP'], ['A100', 'xyz', 'VIP']]), confirmar: true });
+  assert.equal(malo.status, 200);
+  assert.equal(malo.body.conError, 1);
+  assert.equal(malo.body.creadas, 0);
+  // Caja 1: el tipo «Menores» no existe y se crea.
+  const c1 = await api('POST', 'manillas/importar', { archivo: archivo([['Codigo', 'UID', 'Sector'], ['A100', '04:aa:bb:cc:dd', 'Menores'], ['A101', '', 'General']]), confirmar: true, lote: 'Caja 1' });
+  assert.equal(c1.status, 201);
+  assert.equal(c1.body.creadas, 2);
+  assert.deepEqual(c1.body.tiposNuevos.sort(), ['General', 'Menores']);
+  // Caja 2 se suma; repetir un código de la caja 1 da error.
+  const rep = await api('POST', 'manillas/importar', { archivo: archivo([['Código'], ['A101']]) });
+  assert.equal(rep.body.conError, 1);
+  assert.equal((await api('POST', 'manillas/importar', { archivo: archivo([['Código'], ['A102'], ['7']]), confirmar: true })).body.creadas, 2);
+  const est = (await api('GET', 'estado')).body;
+  assert.equal(Object.keys(est.manillas).length, 4);
+  assert.ok(est.manillas['000007']);
+  assert.equal(est.manillas.A100.lote, 'Caja 1');
+  // El chip del Excel identifica la manilla; al activarla conserva el tipo del Excel.
+  assert.equal((await api('GET', 'chip/04AABBCCDD')).body.cod, 'A100');
+  await api('POST', 'metodos', { nombre: 'Efectivo' });
+  assert.equal((await api('POST', 'manillas/A100/activar', { cli: 'Ana' })).status, 200);
+  assert.equal((await api('GET', 'manillas/A100')).body.tipo, 'Menores');
+});
+
+test('puertas y accesos por tipo de cliente', async () => {
+  for (const p of ['Norte', 'Oeste']) assert.equal((await api('POST', 'puertas', { nombre: p })).status, 201);
+  assert.equal((await api('PUT', 'tipos/Menores/accesos', { puertas: ['Norte', 'Sur'] })).status, 400);
+  assert.equal((await api('PUT', 'tipos/Menores/accesos', { puertas: ['Norte', 'Oeste'], ingresos: 4 })).status, 200);
+  assert.equal((await api('PUT', 'tipos/Menores/accesos', { puertas: ['Norte'] }, 'u3')).status, 403);
+  // Renombrar o quitar una puerta actualiza los tipos.
+  await api('PUT', 'puertas/Norte', { nombre: 'Puerta 1' });
+  await api('DELETE', 'puertas/Oeste');
+  const est = (await api('GET', 'estado')).body;
+  assert.deepEqual(est.puertas, ['Puerta 1']);
+  const t = est.tiposInfo.find((x) => x.nombre === 'Menores');
+  assert.deepEqual(t.puertas, ['Puerta 1']);
+  assert.equal(t.ingresos, 4);
+});
+
+test('evento sin iPass: entradas por Excel se canjean una sola vez; días por tipo', async () => {
+  const XLSX = require('../xlsx');
+  const archivo = (filas) => XLSX.escribir([{ nombre: 'Entradas', filas }]).toString('base64');
+  // Sigue en el evento «Excel manillas» (sin iPass), con manillas A101, A102 y 000007.
+  const c = await api('POST', 'entradas/importar', { archivo: archivo([['Código', 'Tipo', 'Titular'], ['VT-1', 'VIP', 'Luis'], ['vt-2', '', '']]), confirmar: true, lote: 'Ventic' });
+  assert.equal(c.status, 201);
+  assert.equal((await api('POST', 'entradas/importar', { archivo: archivo([['Código'], ['VT-1']]) })).body.conError, 1);
+  await api('POST', 'tipos', { nombre: 'VIP' });
+  assert.equal((await api('POST', 'manillas/A102/canjear', { entrada: 'NO-EXISTE' })).status, 409);
+  const ok = await api('POST', 'manillas/A102/canjear', { entrada: 'vt-1' });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.body.cli, 'Luis');
+  assert.equal(ok.body.tipo, 'VIP');
+  // La misma entrada no se canjea dos veces.
+  assert.equal((await api('POST', 'manillas/000007/canjear', { entrada: 'VT-1' })).status, 409);
+  // La manilla A101 trae tipo General del Excel: manda sobre el de la entrada.
+  assert.equal((await api('POST', 'manillas/A101/canjear', { entrada: 'VT-2' })).body.tipo, 'General');
+  const est = (await api('GET', 'estado')).body;
+  assert.deepEqual(est.entradas, { total: 2, canjeadas: 2 });
+  // Días válidos por tipo.
+  assert.equal((await api('PUT', 'tipos/VIP/accesos', { dias: ['2026-13-40'] })).status, 400);
+  assert.equal((await api('PUT', 'tipos/VIP/accesos', { puertas: ['Puerta 1'], ingresos: 2, dias: ['2026-12-20', '2026-12-19'] })).status, 200);
+  assert.deepEqual((await api('GET', 'estado')).body.tiposInfo.find((t) => t.nombre === 'VIP').dias, ['2026-12-19', '2026-12-20']);
 });
