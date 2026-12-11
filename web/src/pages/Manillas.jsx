@@ -194,7 +194,7 @@ function ImportarExcel({ ruta, titulo, que, cols }) {
             {R.creadas ? <div className="msg ok">✓ {R.creadas.toLocaleString('es-BO')} {que} cargadas.</div>
               : R.conError ? <div className="msg err">{R.conError} fila(s) con error. Corrige el Excel y vuelve a subirlo: no se cargó nada.</div>
                 : <div className="msg info">{R.total.toLocaleString('es-BO')} {que} listas para cargar.</div>}
-            {R.tiposNuevos?.length > 0 && <div className="msg info">Se crearán los tipos de cliente: {R.tiposNuevos.join(', ')}. Después ponles límites y puertas en Configuración.</div>}
+            {R.tiposNuevos?.length > 0 && <div className="msg info">{R.creadas ? 'Se crearon' : 'Se crearán'} los tipos de cliente: {R.tiposNuevos.join(', ')}. Después ponles límites y puertas en Configuración.</div>}
             <div className="tbl" style={{ maxHeight: 300, overflow: 'auto' }}><table>
               <thead><tr><th>Fila</th>{cols.map(([k, l]) => <th key={k}>{l}</th>)}<th>Estado</th></tr></thead>
               <tbody>{R.filas.map((f) => (

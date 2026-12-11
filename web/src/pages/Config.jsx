@@ -512,7 +512,7 @@ function Puertas() {
               <div><DoorOpen style={{ width: 16, verticalAlign: -3 }} /> {p}</div>
               <div className="acts">
                 <button className="btn sm" aria-label={'Renombrar ' + p} onClick={() => setModal(<Confirmar titulo={`Renombrar ${p}`} campo={{ label: 'Nuevo nombre' }} boton="Guardar" onSi={(v) => accion(() => put(`puertas/${enc(p)}`, { nombre: v }), { ok: 'Puerta renombrada', silencio: true })} />)}><Pencil /></button>
-                <button className="btn sm danger" aria-label={'Quitar ' + p} onClick={() => accion(() => del(`puertas/${enc(p)}`), { ok: 'Puerta quitada' }).catch(() => {})}><Trash2 /></button>
+                <button className="btn sm danger" aria-label={'Quitar ' + p} onClick={() => setModal(<Confirmar titulo={`Quitar ${p}`} texto="Los tipos de cliente que entraban por esta puerta ya no la tendrán." boton="Quitar" peligro onSi={() => accion(() => del(`puertas/${enc(p)}`), { ok: 'Puerta quitada', silencio: true })} />)}><Trash2 /></button>
               </div>
             </div>
           )) : <span className="muted">Todavía no hay puertas.</span>}
@@ -663,7 +663,7 @@ function General() {
 const TABS = [
   ['puntos', 'Puntos y productos', Store, Puntos], ['usuarios', 'Usuarios y permisos', Users, Usuarios],
   ['tipos', 'Tipos y límites', Tags, Tipos], ['puertas', 'Puertas y accesos', DoorOpen, Puertas], ['metodos', 'Métodos de recarga', Wallet, Metodos],
-  ['marca', 'Marca', Palette, Marca], ['general', 'General y datos', Settings2, General],
+  ['general', 'General y datos', Settings2, General],
 ];
 export default function Config() {
   const { D } = useApp();
