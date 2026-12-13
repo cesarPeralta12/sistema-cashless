@@ -95,6 +95,13 @@ button { font: inherit; cursor: pointer; }
   .tabbar a.active { color: var(--accent); }
 }
 @media (min-width: 861px) { .tabbar { display: none; } }
+/* Celular en horizontal: poca altura. La barra superior no queda fija y el menú inferior va en una línea. */
+@media (max-width: 860px) and (max-height: 480px) and (orientation: landscape) {
+  .topbar { position: static; padding: 6px 16px; }
+  .tabbar { padding: 2px 4px calc(2px + env(safe-area-inset-bottom)); }
+  .tabbar a { flex-direction: row; justify-content: center; gap: 6px; padding: 6px 4px; font-size: 12px; }
+  .tabbar a svg { width: 18px; height: 18px; }
+}
 
 /* ----- componentes ----- */
 .grid { display: grid; gap: 16px; }

@@ -132,6 +132,8 @@ ALTER TABLE productos ADD COLUMN IF NOT EXISTS stock INT CHECK (stock >= 0);
 -- Libro de movimientos inmutable: solo se agregan filas (una corrección es otro movimiento).
 CREATE OR REPLACE FUNCTION movimientos_inmutable() RETURNS trigger AS $f$
 BEGIN
+  -- Única excepción: el administrador elimina una manilla (marcado solo dentro de esa transacción).
+  IF TG_OP = 'DELETE' AND current_setting('cashless.eliminar_manilla', true) = 'si' THEN RETURN OLD; END IF;
   RAISE EXCEPTION 'El libro de movimientos no se puede modificar ni borrar';
 END $f$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS movimientos_inmutable ON movimientos;

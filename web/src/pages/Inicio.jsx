@@ -38,7 +38,7 @@ export default function Inicio() {
 
       <EventoBar />
 
-      {(D.puertas || []).length > 0 && (D.tiposInfo || []).some((t) => !(t.puertas || []).length) && (
+      {yo.rol === 'admin' && (D.puertas || []).length > 0 && (D.tiposInfo || []).some((t) => !(t.puertas || []).length) && (
         <div className="msg err" style={{ marginBottom: 16 }}>
           Hay tipos de cliente sin puerta asignada: {(D.tiposInfo || []).filter((t) => !(t.puertas || []).length).map((t) => t.nombre).join(', ')}. Asígnalas en Configuración → Puertas y accesos.
         </div>

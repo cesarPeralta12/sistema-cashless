@@ -1064,3 +1064,46 @@ test('evento sin iPass: entradas por Excel se canjean una sola vez; días por ti
   assert.equal((await api('PUT', 'tipos/VIP/accesos', { puertas: ['Puerta 1'], ingresos: 2, dias: ['2026-12-20', '2026-12-19'] })).status, 200);
   assert.deepEqual((await api('GET', 'estado')).body.tiposInfo.find((t) => t.nombre === 'VIP').dias, ['2026-12-19', '2026-12-20']);
 });
+
+test('eliminar manilla: solo administrador, con saldo y movimientos; el libro sigue protegido', async () => {
+  // Sigue en el evento «Excel manillas»: A100 está activa.
+  const rec = await api('POST', 'recargas', { cod: 'A100', monto: 100, metodo: 'Efectivo' });
+  assert.equal(rec.status, 201);
+  assert.equal((await api('DELETE', 'manillas/A100', null, 'u2')).status, 403);
+  assert.equal((await api('DELETE', 'manillas/A100', null, 'u3')).status, 403);
+  const r = await api('DELETE', 'manillas/A100');
+  assert.equal(r.status, 200);
+  assert.ok(r.body.movimientos >= 1);
+  const est = (await api('GET', 'estado')).body;
+  assert.equal(est.manillas.A100, undefined);
+  assert.equal((await api('DELETE', 'manillas/A100')).status, 404);
+  // Fuera de esa acción, los movimientos no se pueden borrar.
+  await assert.rejects(pool.query('DELETE FROM movimientos'), /no se puede modificar ni borrar/);
+  const aud = (await pool.query("SELECT detalle FROM auditoria WHERE accion = 'Eliminó manilla'")).rows;
+  assert.ok(aud.some((a) => a.detalle.includes('#A100')));
+});
+
+test('productos desde Excel: «Todos», punto propio, actualizar precio y errores', async () => {
+  const XLSX = require('../xlsx');
+  const archivo = (filas) => XLSX.escribir([{ nombre: 'Productos', filas }]).toString('base64');
+  const ev = (await api('POST', 'eventos', { nombre: 'Productos Excel' })).body;
+  await api('POST', 'sesion/evento', { id: ev.id });
+  for (const p of ['Barra 1', 'Barra 2']) await api('POST', 'puntos', { nombre: p });
+  assert.equal((await fetch(base + 'plantilla-productos', { headers: { Cookie: cookies.u1 } })).status, 200);
+  const malo = await api('POST', 'productos/importar', { archivo: archivo([['Punto', 'Producto', 'Precio'], ['Nada', 'Agua', 10], ['Todos', 'Agua', 'x']]), confirmar: true });
+  assert.equal(malo.body.conError, 2);
+  assert.equal(malo.body.creadas, 0);
+  const ok = await api('POST', 'productos/importar', { archivo: archivo([['Punto', 'Producto', 'Precio', 'Stock', 'Avisar en', 'Restringido'], ['Todos', 'Agua', 10, '', '', ''], ['barra 1', 'Cerveza', '25,5', 100, 10, 'Sí']]), confirmar: true });
+  assert.equal(ok.status, 201);
+  assert.equal(ok.body.creados, 3);
+  let prods = (await api('GET', 'estado')).body.productos;
+  assert.equal(prods.filter((p) => p.nombre === 'Agua').length, 2);
+  const cerveza = prods.find((p) => p.nombre === 'Cerveza');
+  assert.deepEqual([cerveza.punto, cerveza.precio, cerveza.stock, cerveza.restringido], ['Barra 1', 25.5, 100, true]);
+  // El mismo Excel con otro precio actualiza, no duplica.
+  const upd = await api('POST', 'productos/importar', { archivo: archivo([['Punto', 'Producto', 'Precio'], ['Todos', 'agua', 12]]), confirmar: true });
+  assert.deepEqual([upd.body.creados, upd.body.cambiados], [0, 2]);
+  prods = (await api('GET', 'estado')).body.productos;
+  assert.deepEqual(prods.filter((p) => p.nombre === 'Agua').map((p) => p.precio), [12, 12]);
+  assert.equal((await api('POST', 'productos/importar', { archivo: archivo([['Punto', 'Producto', 'Precio'], ['Todos', 'Agua', 1]]) }, 'u3')).status, 403);
+});

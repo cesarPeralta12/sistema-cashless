@@ -1,13 +1,23 @@
 import { useState } from 'react';
-import { Ban, FileUp, Link2, RefreshCw, Search, Ticket, Unlock, UserPlus } from 'lucide-react';
-import { post } from '../api.js';
+import { Ban, FileUp, Link2, RefreshCw, Search, Ticket, Trash2, Unlock, UserPlus } from 'lucide-react';
+import { del, post } from '../api.js';
 import { useApp } from '../store.jsx';
 import { Estado, FilaVacia, Head, Msg, Panel, useMsg } from '../ui.jsx';
 import { CodLink, Confirmar } from '../modales.jsx';
 import { norm } from '../util.js';
 
 export default function Manillas() {
-  const { D, money, accion, setModal } = useApp();
+  const { D, yo, money, accion, setModal } = useApp();
+  // Eliminar (solo administrador): avisa si la manilla tiene saldo o ya se usó, porque se borran también sus movimientos.
+  const eliminar = (m) => {
+    const usada = m.est !== 'Disponible' || m.saldo > 0 || m.cortesia > 0;
+    const texto = m.saldo > 0 || m.cortesia > 0
+      ? `Esta manilla cuenta con saldo: ${money(m.saldo + (m.cortesia || 0))}. Se borrarán también todas sus recargas y cobros, y cambiarán los reportes y el cuadre de caja. No se puede deshacer.`
+      : usada ? 'Esta manilla ya se usó. Se borrarán también sus movimientos y cambiarán los reportes. No se puede deshacer.'
+        : 'La manilla se quitará del evento. No se puede deshacer.';
+    setModal(<Confirmar titulo={`¿Seguro que quieres eliminar la manilla #${m.cod}?`} texto={texto} boton="Eliminar" peligro
+      onSi={() => accion(() => del(`manillas/${m.cod}`), { ok: `Manilla #${m.cod} eliminada`, silencio: true })} />);
+  };
   const [cod, setCod] = useState(''), [cli, setCli] = useState(''), [doc, setDoc] = useState(''), [tel, setTel] = useState(''), [tipo, setTipo] = useState('');
   const [mAs, , asCorrer] = useMsg();
   const [modo, setModo] = useState('canje'), [entrada, setEntrada] = useState('');
@@ -87,25 +97,24 @@ export default function Manillas() {
           </form>
           )}
         </Panel>
-        <Panel titulo="Cargar manillas desde Excel" icono={FileUp} sub="Sube el Excel de cada caja: código impreso, chip y tipo. Cada archivo se suma a lo ya cargado.">
-          <div className="form">
-            <ol className="muted" style={{ margin: 0, paddingLeft: 18 }}>
-              <li>Descarga la <a href="/api/plantilla-manillas">plantilla de Excel</a> (columnas Código, Chip y Tipo).</li>
-              <li>Súbela y revisa la vista previa.</li>
-              <li>Confirma: se cargan todas o ninguna.</li>
-            </ol>
-            <button type="button" className="btn primary" onClick={() => setModal(<ImportarExcel {...MANILLAS} />)}><FileUp />Subir Excel</button>
-          </div>
-        </Panel>
-        {!conIpass && (
-          <Panel titulo="Entradas para canjear" icono={Ticket} sub="Evento sin iPass: carga los códigos de las entradas (de otra ticketera o propias) para canjearlas por manilla.">
+        {/* Columna derecha: las cargas por Excel, una debajo de otra. */}
+        <div className="stack" style={{ gap: 16 }}>
+          <Panel titulo="Cargar manillas desde Excel" icono={FileUp} sub="Un archivo por caja: código impreso, chip y tipo. Cada archivo se suma a lo ya cargado.">
             <div className="form">
-              {D.entradas?.total > 0 && <div className="msg info">{D.entradas.total.toLocaleString('es-BO')} entradas cargadas · {D.entradas.canjeadas.toLocaleString('es-BO')} canjeadas.</div>}
-              <div className="muted">Descarga la <a href="/api/plantilla-entradas">plantilla de entradas</a> (Código, Tipo y Titular). Cada archivo se suma.</div>
-              <button type="button" className="btn" onClick={() => setModal(<ImportarExcel {...ENTRADAS} />)}><FileUp />Subir Excel de entradas</button>
+              <div className="muted">Descarga la <a href="/api/plantilla-manillas">plantilla</a>, súbela y revisa la vista previa: se cargan todas o ninguna.</div>
+              <button type="button" className="btn primary" onClick={() => setModal(<ImportarExcel {...MANILLAS} />)}><FileUp />Subir Excel de manillas</button>
             </div>
           </Panel>
-        )}
+          {!conIpass && (
+            <Panel titulo="Entradas para canjear" icono={Ticket} sub="Evento sin iPass: entradas de otra ticketera o propias, para canjearlas por manilla.">
+              <div className="form">
+                {D.entradas?.total > 0 && <div className="msg info">{D.entradas.total.toLocaleString('es-BO')} entradas cargadas · {D.entradas.canjeadas.toLocaleString('es-BO')} canjeadas.</div>}
+                <div className="muted">Descarga la <a href="/api/plantilla-entradas">plantilla</a> (Código, Tipo y Titular). Cada archivo se suma.</div>
+                <button type="button" className="btn" onClick={() => setModal(<ImportarExcel {...ENTRADAS} />)}><FileUp />Subir Excel de entradas</button>
+              </div>
+            </Panel>
+          )}
+        </div>
       </div>
 
       <section className="panel flush">
@@ -139,6 +148,7 @@ export default function Manillas() {
                         {m.est === 'Bloqueada' && <button className="btn sm" onClick={() => accion(() => post(`manillas/${m.cod}/desbloquear`), { ok: `Manilla #${m.cod} desbloqueada` }).catch(() => {})}><Unlock />Desbloquear</button>}
                         {m.est === 'Bloqueada' && <button className="btn sm" onClick={() => reponer(m)}><RefreshCw />Reponer</button>}
                         {m.est === 'Cerrada' && <button className="btn sm" onClick={() => accion(() => post(`manillas/${m.cod}/liberar`), { ok: `Manilla #${m.cod} disponible` }).catch(() => {})}>Liberar</button>}
+                        {yo.rol === 'admin' && <button className="btn sm danger" aria-label={'Eliminar manilla ' + m.cod} title="Eliminar" onClick={() => eliminar(m)}><Trash2 /></button>}
                       </div></td>
                     </tr>
                   ))}
@@ -155,7 +165,8 @@ const MANILLAS = { ruta: 'manillas/importar', titulo: 'Cargar manillas desde Exc
 const ENTRADAS = { ruta: 'entradas/importar', titulo: 'Cargar entradas desde Excel', que: 'entradas', cols: [['codigo', 'Código', 'mono'], ['tipo', 'Tipo'], ['titular', 'Titular']] };
 
 // Carga por Excel (manillas o entradas): vista previa con errores por fila y alta todo o nada.
-function ImportarExcel({ ruta, titulo, que, cols }) {
+export function ImportarExcel({ ruta, titulo, que, cols, masc }) {
+  const a = masc ? 'os' : 'as';
   const { cargar, setModal } = useApp();
   const [archivo, setArchivo] = useState(null), [nombre, setNombre] = useState('');
   const [R, setR] = useState(null), [err, setErr] = useState(''), [busy, setBusy] = useState(false);
@@ -178,7 +189,7 @@ function ImportarExcel({ ruta, titulo, que, cols }) {
   };
   return (
     <div className="dialog" style={{ maxWidth: 720, width: '100%' }}>
-      <header><div><h4>{titulo}</h4><div className="muted">Se suman a las {que} ya cargadas en este evento.</div></div></header>
+      <header><div><h4>{titulo}</h4><div className="muted">{masc ? `Se suman a los ${que} del evento; los que ya existen se actualizan.` : `Se suman a las ${que} ya cargadas en este evento.`}</div></div></header>
       <div className="body form">
         {!R?.creadas && (
           <>
@@ -191,9 +202,9 @@ function ImportarExcel({ ruta, titulo, que, cols }) {
         )}
         {R && (
           <>
-            {R.creadas ? <div className="msg ok">✓ {R.creadas.toLocaleString('es-BO')} {que} cargadas.</div>
+            {R.creadas ? <div className="msg ok">✓ {R.creados !== undefined ? `${R.creados} nuevo${R.creados === 1 ? '' : 's'} · ${R.cambiados} actualizado${R.cambiados === 1 ? '' : 's'}.` : `${R.creadas.toLocaleString('es-BO')} ${que} cargad${a}.`}</div>
               : R.conError ? <div className="msg err">{R.conError} fila(s) con error. Corrige el Excel y vuelve a subirlo: no se cargó nada.</div>
-                : <div className="msg info">{R.total.toLocaleString('es-BO')} {que} listas para cargar.</div>}
+                : <div className="msg info">{R.total.toLocaleString('es-BO')} fila{R.total === 1 ? '' : 's'} list{R.total === 1 ? 'a' : 'as'} para cargar.</div>}
             {R.tiposNuevos?.length > 0 && <div className="msg info">{R.creadas ? 'Se crearon' : 'Se crearán'} los tipos de cliente: {R.tiposNuevos.join(', ')}. Después ponles límites y puertas en Configuración.</div>}
             <div className="tbl" style={{ maxHeight: 300, overflow: 'auto' }}><table>
               <thead><tr><th>Fila</th>{cols.map(([k, l]) => <th key={k}>{l}</th>)}<th>Estado</th></tr></thead>
@@ -211,7 +222,7 @@ function ImportarExcel({ ruta, titulo, que, cols }) {
       </div>
       <footer>
         <button type="button" className="btn" onClick={() => setModal(null)}>{R?.creadas ? 'Cerrar' : 'Cancelar'}</button>
-        {!R?.creadas && <button type="button" className="btn primary" disabled={!R || R.conError > 0 || busy} onClick={() => enviar(true)}>Cargar {R && !R.conError ? R.total.toLocaleString('es-BO') : ''} {que}</button>}
+        {!R?.creadas && <button type="button" className="btn primary" disabled={!R || R.conError > 0 || busy} onClick={() => enviar(true)}>Cargar {!masc && R && !R.conError ? R.total.toLocaleString('es-BO') : ''} {que}</button>}
       </footer>
     </div>
   );

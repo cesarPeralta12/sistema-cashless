@@ -64,8 +64,10 @@ function crearApp(pool, opciones = {}) {
   const app = express();
   app.set('trust proxy', 1); // detrás del proxy de Coolify: detectar HTTPS para la cookie segura
   const jsonChico = express.json({ limit: '400kb', verify: (req, _res, buf) => { req.raw = buf; } });
-  const jsonGrande = express.json({ limit: '8mb' }); // solo para subir un Excel
-  app.use((req, res, next) => (req.path === '/api/usuarios/importar' ? jsonGrande : jsonChico)(req, res, next));
+  // Solo para subir un Excel: la web acepta archivos de hasta 10 MB (en base64 ocupan ~1,37 veces más).
+  const jsonGrande = express.json({ limit: '15mb' });
+  const CON_EXCEL = new Set(['/api/usuarios/importar', '/api/manillas/importar', '/api/entradas/importar', '/api/productos/importar']);
+  app.use((req, res, next) => (CON_EXCEL.has(req.path) ? jsonGrande : jsonChico)(req, res, next));
 
   // Transacción con reintento simple.
   async function tx(fn) {
@@ -1564,6 +1566,22 @@ function crearApp(pool, opciones = {}) {
     res.json({ cod, chip });
   }));
 
+  // Eliminar una manilla (solo administrador): borra también sus movimientos, así que cambian reportes y caja.
+  app.delete('/api/manillas/:cod', puede('configurar'), h(async (req, res) => {
+    const cod = normCod(req.params.cod), E = evId(req);
+    const r = await tx(async (c) => {
+      const m = await manillaPara(c, E, cod);
+      const n = (await c.query('SELECT count(*)::int AS n FROM movimientos WHERE evento_id = $1 AND cod = $2', [E, cod])).rows[0].n;
+      await c.query("SELECT set_config('cashless.eliminar_manilla', 'si', true)");
+      await c.query('DELETE FROM movimientos WHERE evento_id = $1 AND cod = $2', [E, cod]);
+      await c.query("SELECT set_config('cashless.eliminar_manilla', '', true)");
+      await c.query('DELETE FROM manillas WHERE evento_id = $1 AND cod = $2', [E, cod]);
+      await aud(req, 'Eliminó manilla', `#${cod} · ${m.est} · saldo ${aUnidades(Number(m.saldo))} · ${n} movimiento(s) borrado(s)`, c);
+      return { cod, movimientos: n };
+    });
+    res.json(r);
+  }));
+
   app.post('/api/manillas/:cod/bloquear', puede('manillas'), h(async (req, res) => {
     const cod = normCod(req.params.cod), E = evId(req);
     await tx(async (c) => {
@@ -1791,6 +1809,82 @@ function crearApp(pool, opciones = {}) {
     await aud(req, 'Creó producto', `${punto} · ${nombre} · ${aUnidades(precio)}`);
     res.status(201).json({ ok: true });
   }));
+  // Productos por Excel: Punto (o «Todos» = todos los puntos de venta), Producto, Precio, Stock, Avisar en, Restringido.
+  // Si el producto ya existe en ese punto se actualiza (sirve también para cambiar precios). Todo o nada.
+  app.get('/api/plantilla-productos', puede('configurar'), h(async (_req, res) => {
+    const buf = XLSX.escribir([
+      { nombre: 'Productos', filas: [['Punto', 'Producto', 'Precio', 'Stock', 'Avisar en', 'Restringido'],
+        ['Todos', 'Agua', 10, '', '', ''], ['Todos', 'Cerveza', 25, 500, 100, 'Sí'], ['Barra 1', 'Fernet', 40, 100, 20, 'Sí'], ['Comidas', 'Hamburguesa', 40, '', '', '']] },
+      { nombre: 'Ayuda', filas: [['Columna', 'Qué poner'],
+        ['Punto', 'Obligatorio. Nombre exacto del punto de venta, o «Todos» para cargarlo en todos los puntos de venta.'],
+        ['Producto', 'Obligatorio. Nombre del producto. Si ya existe en ese punto, se actualiza.'],
+        ['Precio', 'Obligatorio. Mayor a 0.'],
+        ['Stock', 'Opcional. Unidades disponibles; vacío = sin control de stock.'],
+        ['Avisar en', 'Opcional. Avisa cuando el stock baja de este número.'],
+        ['Restringido', 'Opcional. «Sí» si no lo pueden comprar los tipos de cliente restringidos (p. ej. alcohol para menores).']] },
+    ]);
+    res.set('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.set('Content-Disposition', 'attachment; filename="plantilla-productos.xlsx"');
+    res.send(buf);
+  }));
+  app.post('/api/productos/importar', puede('configurar'), h(async (req, res) => {
+    const E = evId(req);
+    let filas;
+    try { filas = XLSX.leer(Buffer.from(String(req.body.archivo || ''), 'base64')); } catch (e) { throw new Fallo(400, 'No se pudo leer el Excel: ' + e.message); }
+    const C = { punto: ['punto', 'punto de venta', 'puesto', 'barra'], nombre: ['producto', 'nombre', 'articulo', 'item'], precio: ['precio', 'precio (bs)', 'valor'],
+      stock: ['stock', 'cantidad', 'unidades'], min: ['avisar en', 'minimo', 'stock minimo', 'alerta'], restr: ['restringido', 'restringida', 'solo mayores', '+18'] };
+    const ini = filas.findIndex((f) => f.some((v) => C.nombre.includes(sinTilde(v))));
+    if (ini < 0) throw new Fallo(400, 'No encuentro la columna «Producto». Usa la plantilla.');
+    const tit = filas[ini].map(sinTilde), col = {};
+    for (const [k, alias] of Object.entries(C)) { const i = tit.findIndex((t) => alias.includes(t)); if (i >= 0) col[k] = i; }
+    if (col.punto === undefined || col.precio === undefined) throw new Fallo(400, 'Faltan las columnas «Punto» y «Precio». Usa la plantilla.');
+    const datos = filas.slice(ini + 1).filter((f) => f.some((v) => String(v ?? '').trim()));
+    if (!datos.length) throw new Fallo(400, 'El Excel no tiene productos.');
+    if (datos.length > 2000) throw new Fallo(400, 'Máximo 2.000 filas por archivo.');
+    const puntos = (await pool.query('SELECT nombre, tipo FROM puntos WHERE evento_id = $1', [E])).rows;
+    const deVenta = puntos.filter((p) => p.tipo === 'venta').map((p) => p.nombre);
+    const porNombre = new Map(puntos.map((p) => [sinTilde(p.nombre), p.nombre]));
+    const ya = new Map((await pool.query('SELECT id, punto, nombre FROM productos WHERE evento_id = $1', [E])).rows.map((r) => [r.punto + '|' + sinTilde(r.nombre), Number(r.id)]));
+    const vistos = new Set(), L = [];
+    datos.forEach((f, i) => {
+      const v = (k) => (col[k] === undefined ? '' : String(f[col[k]] ?? '').trim());
+      const errores = [], pto = v('punto'), nombre = v('nombre').slice(0, 40);
+      let precio = null, stock = null, min = null;
+      if (!nombre) errores.push('Falta el producto');
+      try { precio = aCentavos(v('precio').replace(',', '.')); } catch { errores.push('Precio no válido'); }
+      try { stock = leerStock(v('stock')); } catch { errores.push('Stock no válido'); }
+      try { min = leerStock(v('min')); } catch { errores.push('«Avisar en» no válido'); }
+      const restringido = ['si', 'sí', 'x', '1', 'true', 'yes'].includes(sinTilde(v('restr')));
+      let destinos = [];
+      if (!pto) errores.push('Falta el punto');
+      else if (sinTilde(pto) === 'todos') { destinos = deVenta; if (!destinos.length) errores.push('No hay puntos de venta creados'); }
+      else if (porNombre.has(sinTilde(pto))) destinos = [porNombre.get(sinTilde(pto))];
+      else errores.push(`No existe el punto «${pto}»: créalo primero`);
+      for (const d of destinos) {
+        const k = d + '|' + sinTilde(nombre);
+        if (vistos.has(k)) errores.push(`Repetido en el archivo (${d})`);
+        vistos.add(k);
+      }
+      const nuevos = destinos.filter((d) => !ya.has(d + '|' + sinTilde(nombre))).length;
+      L.push({ fila: ini + i + 2, punto: pto, nombre, precio: precio === null ? '' : aUnidades(precio), stock: stock ?? '', restringido: restringido ? 'Sí' : '',
+        accion: errores.length ? '' : `${nuevos ? nuevos + ' nuevo(s)' : ''}${nuevos && destinos.length - nuevos ? ' · ' : ''}${destinos.length - nuevos ? destinos.length - nuevos + ' se actualiza(n)' : ''}`,
+        errores: [...new Set(errores)], _d: destinos, _p: precio, _s: stock, _m: min, _r: restringido });
+    });
+    const conError = L.filter((x) => x.errores.length).length;
+    const resumen = { filas: L.slice(0, 500).map(({ _d, _p, _s, _m, _r, ...x }) => x), total: L.length, conError };
+    if (!req.body.confirmar || conError) return res.json({ ...resumen, creadas: 0 });
+    let creados = 0, cambiados = 0;
+    await tx(async (c) => {
+      for (const x of L) for (const d of x._d) {
+        const id = ya.get(d + '|' + sinTilde(x.nombre));
+        if (id) { await c.query('UPDATE productos SET precio = $2, stock = $3, stock_min = $4, restringido = $5 WHERE id = $1', [id, x._p, x._s, x._m, x._r]); cambiados++; }
+        else { await c.query('INSERT INTO productos (evento_id, punto, nombre, precio, restringido, stock, stock_min) VALUES ($1,$2,$3,$4,$5,$6,$7)', [E, d, x.nombre, x._p, x._r, x._s, x._m]); creados++; }
+      }
+      await aud(req, 'Importó productos', `${creados} nuevo(s) · ${cambiados} actualizado(s) desde Excel`, c);
+    });
+    res.status(201).json({ ...resumen, creadas: creados + cambiados, creados, cambiados });
+  }));
+
   app.put('/api/productos/:id', puede('configurar'), h(async (req, res) => {
     const id = Number(req.params.id) || 0;
     const { rows } = await pool.query('SELECT * FROM productos WHERE id = $1 AND evento_id = $2', [id, evId(req)]);

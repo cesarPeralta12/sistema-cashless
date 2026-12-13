@@ -104,7 +104,7 @@ function leer(buf) {
   if (!hoja) throw new Error('El archivo no tiene hojas.');
   const x = z[hoja].toString('utf8');
   const filas = [];
-  for (const row of (x.match(/<row\b[\s\S]*?<\/row>|<row\b[^>]*\/>/g) || []).slice(0, 5001)) {
+  for (const row of (x.match(/<row\b[\s\S]*?<\/row>|<row\b[^>]*\/>/g) || []).slice(0, 50101)) {
     const f = [];
     for (const c of row.match(/<c\b[^>]*\/>|<c\b[^>]*>[\s\S]*?<\/c>/g) || []) {
       const ref = (c.match(/\br="([A-Z]+)\d+"/) || [])[1], t = (c.match(/\bt="(\w+)"/) || [])[1];

@@ -4,6 +4,10 @@ import { del, get, post, put } from '../api.js';
 import { useApp } from '../store.jsx';
 import { Clave, FilaVacia, Icono, Msg, Panel, useMsg, Head } from '../ui.jsx';
 import { Confirmar } from '../modales.jsx';
+import { ImportarExcel } from './Manillas.jsx';
+
+const PRODUCTOS = { ruta: 'productos/importar', titulo: 'Cargar productos desde Excel', que: 'productos', masc: true,
+  cols: [['punto', 'Punto'], ['nombre', 'Producto'], ['precio', 'Precio'], ['stock', 'Stock'], ['restringido', 'Restr.'], ['accion', 'Se hará']] };
 import { ESTADO_IPASS, FuncionesIpass } from '../Evento.jsx';
 import { PERM, PIN_ROLES, ROL, ROLES, STOCK_BAJO } from '../util.js';
 
@@ -143,6 +147,10 @@ function Puntos() {
       <section className="panel flush">
         <div className="ph">
           <h3>Productos</h3>
+          <div className="acts">
+            <a className="btn sm" href="/api/plantilla-productos"><Download />Plantilla</a>
+            <button type="button" className="btn sm" onClick={() => setModal(<ImportarExcel {...PRODUCTOS} />)}><FileUp />Cargar desde Excel</button>
+          </div>
           <div style={{ flex: '0 1 220px' }}><select value={sel} onChange={(e) => setPt(e.target.value)} aria-label="Punto">
             {D.puntos.length ? D.puntos.map((p) => <option key={p}>{p}</option>) : <option value="">Primero crea un punto</option>}
           </select></div>
