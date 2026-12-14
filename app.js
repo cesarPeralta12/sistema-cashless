@@ -1582,6 +1582,23 @@ function crearApp(pool, opciones = {}) {
     res.json(r);
   }));
 
+  // Borrar solo los datos: la manilla queda como recién cargada (mismo código, chip y lote), Disponible, sin cliente,
+  // tipo, entrada (que queda libre para volver a canjearse), saldo ni movimientos. Solo administrador.
+  app.post('/api/manillas/:cod/reiniciar', puede('configurar'), h(async (req, res) => {
+    const cod = normCod(req.params.cod), E = evId(req);
+    const r = await tx(async (c) => {
+      const m = await manillaPara(c, E, cod);
+      const n = (await c.query('SELECT count(*)::int AS n FROM movimientos WHERE evento_id = $1 AND cod = $2', [E, cod])).rows[0].n;
+      await c.query("SELECT set_config('cashless.eliminar_manilla', 'si', true)");
+      await c.query('DELETE FROM movimientos WHERE evento_id = $1 AND cod = $2', [E, cod]);
+      await c.query("SELECT set_config('cashless.eliminar_manilla', '', true)");
+      await c.query("UPDATE manillas SET est = 'Disponible', cli = '', doc = '', tel = '', tipo = '', saldo = 0, cortesia = 0, entrada = NULL WHERE evento_id = $1 AND cod = $2", [E, cod]);
+      await aud(req, 'Borró datos de manilla', `#${cod} · estaba ${m.est} · saldo ${aUnidades(Number(m.saldo))}${m.entrada ? ' · entrada ' + m.entrada + ' liberada' : ''} · ${n} movimiento(s) borrado(s)`, c);
+      return { cod, movimientos: n, entrada: m.entrada || null };
+    });
+    res.json(r);
+  }));
+
   app.post('/api/manillas/:cod/bloquear', puede('manillas'), h(async (req, res) => {
     const cod = normCod(req.params.cod), E = evId(req);
     await tx(async (c) => {

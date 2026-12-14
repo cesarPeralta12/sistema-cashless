@@ -1107,3 +1107,25 @@ test('productos desde Excel: «Todos», punto propio, actualizar precio y errore
   assert.deepEqual(prods.filter((p) => p.nombre === 'Agua').map((p) => p.precio), [12, 12]);
   assert.equal((await api('POST', 'productos/importar', { archivo: archivo([['Punto', 'Producto', 'Precio'], ['Todos', 'Agua', 1]]) }, 'u3')).status, 403);
 });
+
+test('borrar solo los datos de una manilla: queda disponible, conserva código y chip, libera la entrada', async () => {
+  const XLSX = require('../xlsx');
+  const archivo = (filas) => XLSX.escribir([{ nombre: 'H', filas }]).toString('base64');
+  const ev = (await api('POST', 'eventos', { nombre: 'Reiniciar manilla' })).body;
+  await api('POST', 'sesion/evento', { id: ev.id });
+  await api('POST', 'manillas/importar', { confirmar: true, archivo: archivo([['Código', 'Chip'], ['000001', '04AABBCCDD0011']]) });
+  await api('POST', 'entradas/importar', { confirmar: true, archivo: archivo([['Código', 'Tipo', 'Titular'], ['RE-1', '', 'Ana']]) });
+  assert.equal((await api('POST', 'manillas/000001/canjear', { entrada: 'RE-1' })).status, 200);
+  await api('POST', 'metodos', { nombre: 'Efectivo' });
+  await api('POST', 'turno/abrir', { inicial: 0 });
+  assert.equal((await api('POST', 'recargas', { cod: '000001', monto: 30, metodo: 'Efectivo' })).status, 201);
+  assert.equal((await api('POST', 'manillas/000001/reiniciar', {}, 'u3')).status, 403);
+  const r = await api('POST', 'manillas/000001/reiniciar', {});
+  assert.equal(r.status, 200);
+  assert.equal(r.body.entrada, 'RE-1');
+  const m = (await api('GET', 'estado')).body.manillas['000001'];
+  assert.deepEqual([m.est, m.cli, m.saldo, m.chip, m.entrada], ['Disponible', '', 0, '04AABBCCDD0011', null]);
+  // La entrada se puede volver a canjear con la misma manilla.
+  assert.equal((await api('POST', 'manillas/000001/canjear', { entrada: 'RE-1' })).status, 200);
+  assert.equal((await api('GET', 'conciliacion')).body.ok, true);
+});

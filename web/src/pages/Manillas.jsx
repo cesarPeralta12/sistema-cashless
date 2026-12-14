@@ -9,15 +9,7 @@ import { norm } from '../util.js';
 export default function Manillas() {
   const { D, yo, money, accion, setModal } = useApp();
   // Eliminar (solo administrador): avisa si la manilla tiene saldo o ya se usó, porque se borran también sus movimientos.
-  const eliminar = (m) => {
-    const usada = m.est !== 'Disponible' || m.saldo > 0 || m.cortesia > 0;
-    const texto = m.saldo > 0 || m.cortesia > 0
-      ? `Esta manilla cuenta con saldo: ${money(m.saldo + (m.cortesia || 0))}. Se borrarán también todas sus recargas y cobros, y cambiarán los reportes y el cuadre de caja. No se puede deshacer.`
-      : usada ? 'Esta manilla ya se usó. Se borrarán también sus movimientos y cambiarán los reportes. No se puede deshacer.'
-        : 'La manilla se quitará del evento. No se puede deshacer.';
-    setModal(<Confirmar titulo={`¿Seguro que quieres eliminar la manilla #${m.cod}?`} texto={texto} boton="Eliminar" peligro
-      onSi={() => accion(() => del(`manillas/${m.cod}`), { ok: `Manilla #${m.cod} eliminada`, silencio: true })} />);
-  };
+  const eliminar = (m) => setModal(<EliminarManilla m={m} />);
   const [cod, setCod] = useState(''), [cli, setCli] = useState(''), [doc, setDoc] = useState(''), [tel, setTel] = useState(''), [tipo, setTipo] = useState('');
   const [mAs, , asCorrer] = useMsg();
   const [modo, setModo] = useState('canje'), [entrada, setEntrada] = useState('');
@@ -165,6 +157,47 @@ const MANILLAS = { ruta: 'manillas/importar', titulo: 'Cargar manillas desde Exc
 const ENTRADAS = { ruta: 'entradas/importar', titulo: 'Cargar entradas desde Excel', que: 'entradas', cols: [['codigo', 'Código', 'mono'], ['tipo', 'Tipo'], ['titular', 'Titular']] };
 
 // Carga por Excel (manillas o entradas): vista previa con errores por fila y alta todo o nada.
+// Dos formas de quitar una manilla: borrar solo sus datos (queda Disponible con el mismo código y chip) o eliminarla del evento.
+function EliminarManilla({ m }) {
+  const { money, accion, setModal } = useApp();
+  const [modo, setModo] = useState('datos'), [busy, setBusy] = useState(false), [err, setErr] = useState('');
+  const saldo = (m.saldo || 0) + (m.cortesia || 0);
+  const usada = m.est !== 'Disponible' || saldo > 0;
+  const OPS = [
+    ['datos', 'Borrar solo los datos', `Se mantienen el código #${m.cod} y su chip. Queda Disponible, sin cliente, tipo ni saldo${m.entrada ? ', y su entrada vuelve a quedar libre para canjearse' : ''}.`],
+    ['todo', 'Eliminar manilla completa', 'Se quita del evento con su código y su chip. Para volver a usarla hay que cargarla de nuevo por Excel.'],
+  ];
+  const si = async () => {
+    setBusy(true); setErr('');
+    try {
+      await accion(() => (modo === 'datos' ? post(`manillas/${m.cod}/reiniciar`, {}) : del(`manillas/${m.cod}`)),
+        { ok: modo === 'datos' ? `Datos de la manilla #${m.cod} borrados: quedó disponible` : `Manilla #${m.cod} eliminada`, silencio: true });
+      setModal(null);
+    } catch (x) { setErr(x.message); }
+    setBusy(false);
+  };
+  return (
+    <div className="dialog sm">
+      <header><h4>¿Qué quieres hacer con la manilla #{m.cod}?</h4></header>
+      <div className="body form">
+        {OPS.map(([k, t, d]) => (
+          <label key={k} style={{ display: 'flex', alignItems: 'flex-start', gap: 10, padding: 12, border: '1px solid var(--line)', borderRadius: 12, borderColor: modo === k ? 'var(--acc)' : undefined, cursor: 'pointer' }}>
+            <input type="radio" name="em" checked={modo === k} onChange={() => setModo(k)} style={{ width: 18, height: 18, minWidth: 18, flex: 'none', margin: '2px 0 0', padding: 0 }} />
+            <span style={{ textAlign: 'left', flex: 1 }}><strong>{t}</strong><br /><small className="muted">{d}</small></span>
+          </label>
+        ))}
+        {saldo > 0 && <div className="msg err">Esta manilla cuenta con saldo: {money(saldo)}. Se borrarán también todas sus recargas y cobros, y cambiarán los reportes y el cuadre de caja.</div>}
+        {saldo === 0 && usada && <div className="msg info">Se borrarán también sus movimientos. No se puede deshacer.</div>}
+        {err && <div className="msg err">{err}</div>}
+      </div>
+      <footer>
+        <button type="button" className="btn" onClick={() => setModal(null)}>Cancelar</button>
+        <button type="button" className="btn danger solid" disabled={busy} onClick={si}>{modo === 'datos' ? 'Borrar datos' : 'Eliminar manilla'}</button>
+      </footer>
+    </div>
+  );
+}
+
 export function ImportarExcel({ ruta, titulo, que, cols, masc }) {
   const a = masc ? 'os' : 'as';
   const { cargar, setModal } = useApp();
