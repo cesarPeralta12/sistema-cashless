@@ -46,6 +46,53 @@ function Turno() {
   );
 }
 
+// Una fila por cajero: el Administrador abre o cierra el turno de ese cajero.
+function FilaTurno({ u, turno }) {
+  const { money } = useApp();
+  const [val, setVal] = useState('');
+  const [m, , correr] = useMsg();
+  const abierto = turno && !turno.cerrado;
+  const enviar = async (e) => {
+    e.preventDefault();
+    if (abierto) {
+      if (await correr(() => post('turno/cerrar-ajeno', { usuarioId: u.id, declarado: val }), '✓ Turno cerrado')) setVal('');
+    } else {
+      if (await correr(() => post('turno/abrir-ajeno', { usuarioId: u.id, inicial: val }), '✓ Turno abierto')) setVal('');
+    }
+  };
+  return (
+    <div className="stack" style={{ gap: 6, padding: '10px 0', borderTop: '1px solid var(--linea, #ffffff14)' }}>
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'baseline' }}>
+        <b>{u.nombre}</b>
+        <span className="mut" style={{ fontSize: 13 }}>
+          {abierto ? `Abierto desde ${hora(turno.abierto)} · inicial ${money(turno.inicial)}` : 'Sin turno'}
+        </span>
+      </div>
+      <form className="row" onSubmit={enviar}>
+        <div style={{ flex: 1 }}>
+          <input type="number" min="0" step="0.01" value={val} onChange={(e) => setVal(e.target.value)}
+            placeholder={abierto ? 'Efectivo contado al cerrar' : 'Efectivo inicial'} />
+        </div>
+        <button className={`btn ${abierto ? 'danger' : 'primary'}`}>{abierto ? 'Cerrar turno' : 'Abrir turno'}</button>
+      </form>
+      <Msg m={m} />
+    </div>
+  );
+}
+
+// Panel del Administrador: ver y controlar el turno de cada cajero.
+function TurnosCajeros() {
+  const { D } = useApp();
+  const cajeros = D.usuarios.filter((u) => u.rol === 'caja');
+  if (!cajeros.length) return null;
+  const turnoDe = (id) => D.turnos.find((t) => t.usuario_id === id && !t.cerrado);
+  return (
+    <Panel titulo="Turnos de los cajeros" icono={Clock} sub="Abre el turno de un cajero con su capital, o ciérralo declarando el efectivo contado. El cajero también puede abrirlo desde la app.">
+      {cajeros.map((u) => <FilaTurno key={u.id} u={u} turno={turnoDe(u.id)} />)}
+    </Panel>
+  );
+}
+
 export default function Recargas() {
   const { D, yo, money, toast } = useApp();
   const ver = useComprobante();
@@ -102,6 +149,7 @@ export default function Recargas() {
             </form>
           </Panel>
           {['admin', 'caja'].includes(yo.rol) && <Turno />}
+          {yo.rol === 'admin' && <TurnosCajeros />}
         </div>
         <section className="panel flush">
           <div className="ph"><h3>Últimas recargas</h3></div>

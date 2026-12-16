@@ -899,6 +899,45 @@ function crearApp(pool, opciones = {}) {
     res.json(r);
   }));
 
+  // El Administrador abre el turno de un cajero concreto desde el panel (le entrega el capital de caja).
+  // El cajero también puede abrirlo él mismo desde la app; es el mismo turno.
+  app.post('/api/turno/abrir-ajeno', puede('turno'), h(async (req, res) => {
+    if (req.u.rol !== 'admin') throw new Fallo(403, 'Solo el Administrador puede abrir el turno de otro cajero.');
+    abierto(req);
+    const uid = String(req.body.usuarioId ?? '').trim();
+    if (!uid) throw new Fallo(400, 'Falta el cajero.');
+    const ini = req.body.inicial === '' || req.body.inicial == null ? 0 : Number(req.body.inicial);
+    if (!Number.isFinite(ini) || ini < 0) throw new Fallo(400, 'El efectivo inicial no es válido.');
+    const u = (await pool.query('SELECT id, nombre, rol FROM usuarios WHERE id = $1', [uid])).rows[0];
+    if (!u) throw new Fallo(404, 'Ese usuario no existe.');
+    if (!PERMISOS.turno.includes(u.rol)) throw new Fallo(400, `${u.nombre} no es un perfil de caja; no puede tener turno.`);
+    try {
+      await pool.query('INSERT INTO turnos (usuario_id, usuario, inicial, evento_id) VALUES ($1, $2, $3, $4)', [u.id, u.nombre, Math.round(ini * 100), evId(req)]);
+    } catch (e) {
+      if (e.code === '23505') throw new Fallo(409, `${u.nombre} ya tiene un turno abierto.`);
+      throw e;
+    }
+    res.status(201).json({ ok: true });
+  }));
+
+  // El Administrador cierra el turno de un cajero concreto, declarando el efectivo contado.
+  app.post('/api/turno/cerrar-ajeno', puede('turno'), h(async (req, res) => {
+    if (req.u.rol !== 'admin') throw new Fallo(403, 'Solo el Administrador puede cerrar el turno de otro cajero.');
+    const uid = String(req.body.usuarioId ?? '').trim();
+    if (!uid) throw new Fallo(400, 'Falta el cajero.');
+    const dec = Number(req.body.declarado);
+    if (req.body.declarado === '' || !Number.isFinite(dec) || dec < 0) throw new Fallo(400, 'Ingresa el efectivo contado.');
+    const r = await tx(async (c) => {
+      const t = await turnoAbierto(c, uid);
+      if (!t) throw new Fallo(409, 'Ese cajero no tiene un turno abierto.');
+      const s = await resumenTurno(c, t);
+      const upd = await c.query('UPDATE turnos SET cerrado = now(), esperado = $2, declarado = $3 WHERE id = $1 RETURNING *',
+        [t.id, s.esperadoCent, Math.round(dec * 100)]);
+      return { ...s, ...fmtTurno(upd.rows[0]) };
+    });
+    res.json(r);
+  }));
+
   // ---------- manillas: lectura con bloqueo ----------
   async function manillaPara(c, E, cod) {
     const { rows } = await c.query('SELECT * FROM manillas WHERE evento_id = $1 AND cod = $2 FOR UPDATE', [E, cod]);
