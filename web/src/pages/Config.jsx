@@ -436,6 +436,36 @@ function FilaTipo({ t }) {
   );
 }
 
+// Límites del modo sin internet, cobro solo con la manilla y paso de evento de prueba a evento real.
+function SinInternet() {
+  const { D, accion, setModal } = useApp();
+  const ev = D.evento || {}, s = ev.sinRed || {};
+  const t = (n) => (n ? String(n) : '');
+  const [f, setF] = useState({ cobro: t(s.cobro), total: t(s.total), horas: t(s.horas) });
+  useEffect(() => { setF({ cobro: t(s.cobro), total: t(s.total), horas: t(s.horas) }); }, [s.cobro, s.total, s.horas]);
+  const guardar = (b, ok) => accion(() => put('eventos/' + ev.id, b), { ok });
+  const campo = (k, l, ph) => <div><label htmlFor={'off-' + k}>{l}</label><input id={'off-' + k} type="number" min="0" step={k === 'horas' ? 1 : 0.01} value={f[k]} onChange={(e) => setF({ ...f, [k]: e.target.value })} placeholder={ph} /></div>;
+  return (
+    <>
+      <h3 style={{ margin: '22px 0 4px' }}>Sin internet</h3>
+      <p className="muted" style={{ marginTop: 0, fontSize: 13.5 }}>Lo máximo que se arriesga mientras la app cobra sin conexión. Vacío = sin límite.</p>
+      <form className="form" onSubmit={(e) => { e.preventDefault(); guardar({ sinRed: { cobro: f.cobro, total: f.total, horas: +f.horas || 0 } }, 'Límites sin internet guardados').catch(() => {}); }}>
+        {campo('cobro', 'Máximo por cobro', 'Sin límite')}
+        {campo('total', 'Máximo por manilla hasta volver a tener internet', 'Sin límite')}
+        {campo('horas', 'Horas que un celular puede trabajar sin conectarse', 'Sin límite')}
+        <button className="btn primary">Guardar</button>
+      </form>
+      <label className="chk" style={{ marginTop: 16 }}><input type="checkbox" checked={!!ev.soloManilla} onChange={(e) => guardar({ soloManilla: e.target.checked }, e.target.checked ? 'Solo se cobra acercando la manilla' : 'También se puede cobrar con el número').catch(() => {})} />Cobrar solo acercando la manilla</label>
+      <p className="muted" style={{ margin: '4px 0 0', fontSize: 13 }}>Impide cobrar escribiendo el número o leyendo el QR. Los cobros se hacen con la app, no desde esta web.</p>
+      <h3 style={{ margin: '22px 0 4px' }}>{ev.prueba ? 'Evento de prueba' : 'Evento real'}</h3>
+      {ev.prueba ? <>
+        <p className="muted" style={{ marginTop: 0, fontSize: 13.5 }}>Se pueden borrar manillas con sus ventas y recargas. Antes de mover dinero real, pásalo a evento real.</p>
+        <button className="btn" onClick={() => setModal(<Confirmar titulo="Pasar a evento real" texto="Desde ahora no se podrán borrar manillas con movimientos, ni usar «Borrar todo». Con movimientos registrados no se puede volver atrás." boton="Pasar a evento real" onSi={() => guardar({ prueba: false }, 'Ahora es un evento real')} />)}>Pasar a evento real</button>
+      </> : <p className="muted" style={{ marginTop: 0, fontSize: 13.5 }}>Los movimientos están protegidos: las manillas con ventas o recargas no se pueden borrar.</p>}
+    </>
+  );
+}
+
 function Tipos() {
   const { D, accion, money } = useApp();
   const [nom, setNom] = useState('');
@@ -460,6 +490,7 @@ function Tipos() {
           <div><input type="number" min="0" step="0.01" value={lim} onChange={(e) => setLim(e.target.value)} placeholder="Sin límite" aria-label="Monto máximo por cobro" /></div>
           <button className="btn primary">Guardar</button>
         </form>
+        <SinInternet />
       </Panel>
     </div>
   );

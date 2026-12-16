@@ -159,7 +159,7 @@ const ENTRADAS = { ruta: 'entradas/importar', titulo: 'Cargar entradas desde Exc
 // Carga por Excel (manillas o entradas): vista previa con errores por fila y alta todo o nada.
 // Dos formas de quitar una manilla: borrar solo sus datos (queda Disponible con el mismo código y chip) o eliminarla del evento.
 function EliminarManilla({ m }) {
-  const { money, accion, setModal } = useApp();
+  const { D, money, accion, setModal } = useApp();
   const [modo, setModo] = useState('datos'), [busy, setBusy] = useState(false), [err, setErr] = useState('');
   const saldo = (m.saldo || 0) + (m.cortesia || 0);
   const usada = m.est !== 'Disponible' || saldo > 0;
@@ -167,6 +167,8 @@ function EliminarManilla({ m }) {
     ['datos', 'Borrar solo los datos', `Se mantienen el código #${m.cod} y su chip. Queda Disponible, sin cliente, tipo ni saldo${m.entrada ? ', y su entrada vuelve a quedar libre para canjearse' : ''}.`],
     ['todo', 'Eliminar manilla completa', 'Se quita del evento con su código y su chip. Para volver a usarla hay que cargarla de nuevo por Excel.'],
   ];
+  // En un evento real no se borra lo que ya tiene ventas o recargas.
+  const real = D.evento && !D.evento.prueba;
   const si = async () => {
     setBusy(true); setErr('');
     try {
@@ -186,6 +188,7 @@ function EliminarManilla({ m }) {
             <span style={{ textAlign: 'left', flex: 1 }}><strong>{t}</strong><br /><small className="muted">{d}</small></span>
           </label>
         ))}
+        {real && usada && <div className="msg info">Este es un evento real: si la manilla tiene movimientos no se podrá borrar. Usa Cierre de cuenta o un ajuste.</div>}
         {saldo > 0 && <div className="msg err">Esta manilla cuenta con saldo: {money(saldo)}. Se borrarán también todas sus recargas y cobros, y cambiarán los reportes y el cuadre de caja.</div>}
         {saldo === 0 && usada && <div className="msg info">Se borrarán también sus movimientos. No se puede deshacer.</div>}
         {err && <div className="msg err">{err}</div>}

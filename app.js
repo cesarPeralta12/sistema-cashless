@@ -9,6 +9,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const A = require('./auth');
 const XLSX = require('./xlsx');
+const { claveChip, leerBloque, eventoDeBloque, masViejo } = require('./chip');
 
 // Qué perfil puede hacer cada acción (la misma tabla que se ve en Configuración).
 const PERMISOS = {
@@ -27,6 +28,8 @@ const PERMISOS = {
 // Una recarga cuenta como efectivo en el turno si su método contiene "efectivo".
 const ES_EFECTIVO = "met ILIKE '%efectivo%'";
 const ROLES = ['admin', 'supervisor', 'caja', 'punto', 'contador'];
+// Perfiles que leen o graban manillas con la app.
+const OPERA_CHIP = ['admin', 'caja', 'supervisor', 'punto'];
 const VENCE = ['no', 'cortesia', 'todo'];
 // Tipos de punto: qué se hace en cada uno (pedido de la reunión del 2/12).
 const TIPOS_PUNTO = ['venta', 'recarga', 'devolucion', 'canje', 'control'];
@@ -198,16 +201,14 @@ function crearApp(pool, opciones = {}) {
     const ip = req.ip || 'x', ahoraL = Date.now();
     const vi = (intentosIp.get(ip) || []).filter((t) => ahoraL - t < 15 * 60000);
     if (vi.length >= 30) throw new Fallo(429, 'Demasiados intentos desde este equipo. Espera unos minutos.');
+    // El intento se cuenta ANTES de comprobar la clave: muchas peticiones a la vez no pueden probar más claves que el máximo.
+    const n = (await pool.query('UPDATE usuarios SET intentos = intentos + 1 WHERE id = $1 AND (bloqueado_hasta IS NULL OR bloqueado_hasta <= now()) RETURNING intentos', [id])).rows[0];
+    if (!n || n.intentos > A.MAX_INTENTOS) throw new Fallo(429, 'Demasiados intentos fallidos. Prueba de nuevo más tarde.');
     if (!A.verificarClave(clave, u.clave_hash)) {
       vi.push(ahoraL); intentosIp.set(ip, vi);
       if (intentosIp.size > 5000) intentosIp.clear();
-      // Contador atómico en la base: peticiones simultáneas no pueden saltarse el bloqueo.
-      const n = (await pool.query(`UPDATE usuarios SET intentos = intentos + 1,
-          bloqueado_hasta = CASE WHEN intentos + 1 >= $2 THEN now() + interval '${A.MINUTOS_BLOQUEO} minutes' ELSE bloqueado_hasta END
-        WHERE id = $1 AND (bloqueado_hasta IS NULL OR bloqueado_hasta <= now()) RETURNING intentos`, [id, A.MAX_INTENTOS])).rows[0];
-      if (!n) throw new Fallo(429, 'Demasiados intentos fallidos. Prueba de nuevo más tarde.');
       if (n.intentos >= A.MAX_INTENTOS) {
-        await pool.query('UPDATE usuarios SET intentos = 0 WHERE id = $1', [id]);
+        await pool.query(`UPDATE usuarios SET intentos = 0, bloqueado_hasta = now() + interval '${A.MINUTOS_BLOQUEO} minutes' WHERE id = $1`, [id]);
         await auditar(u.nombre, 'Usuario bloqueado', `${A.MAX_INTENTOS} intentos fallidos de inicio de sesión`);
         throw new Fallo(429, `Demasiados intentos fallidos. Usuario bloqueado por ${A.MINUTOS_BLOQUEO} minutos.`);
       }
@@ -280,7 +281,14 @@ function crearApp(pool, opciones = {}) {
       evento: fmtEvento(ev),
       moneda: ev.moneda,
       // Clave para firmar el saldo que se graba en el chip (modo sin internet de la app). Derivada del secreto del evento.
-      chipClave: crypto.createHmac('sha256', ev.secreto).update('chip|v1').digest('hex'),
+      // Solo la reciben los perfiles que usan manillas.
+      chipClave: OPERA_CHIP.includes(yo.rol) ? claveChip(ev.secreto).toString('hex') : undefined,
+      // Hora del servidor y diferencia de la zona del negocio (minutos): la app no depende del reloj de cada celular.
+      ahora: Math.floor(Date.now() / 1000),
+      zonaMin: Number((await pool.query("SELECT extract(epoch from ((now() AT TIME ZONE $1) - (now() AT TIME ZONE 'UTC'))) / 60 AS m", [c.zona])).rows[0].m),
+      sinRed: { cobro: aUnidades(ev.off_cobro), total: aUnidades(ev.off_total), horas: ev.off_horas },
+      soloManilla: ev.solo_manilla,
+      incidencias: PERMISOS.reportes.includes(yo.rol) ? (await pool.query('SELECT count(*)::int AS n FROM incidencias WHERE evento_id = $1 AND revisado_t IS NULL', [E])).rows[0].n : 0,
       limCobro: aUnidades(ev.lim_cobro),
       puertas: (await pool.query('SELECT nombre FROM puertas WHERE evento_id = $1 ORDER BY creado', [E])).rows.map((r) => r.nombre),
       entradas: solo ? null : (await pool.query(`SELECT count(*)::int AS total, count(m.cod)::int AS canjeadas FROM entradas e
@@ -293,6 +301,10 @@ function crearApp(pool, opciones = {}) {
       tipos: tp.rows.map((r) => r.nombre),
       metodos: mt.rows.map((r) => r.nombre),
       manillas,
+      // Manillas dadas de baja en el panel (hora en segundos): sin internet, la app rechaza chips grabados antes de esa hora.
+      bajas: Object.fromEntries((await pool.query('SELECT cod, extract(epoch from baja_t)::bigint AS t FROM manillas WHERE evento_id = $1 AND baja_t IS NOT NULL', [E])).rows.map((r) => [r.cod, Number(r.t)])),
+      // Contador más alto visto en cada chip: un chip con un contador menor es una copia vieja.
+      conts: Object.fromEntries((await pool.query('SELECT cod, chip_cont FROM manillas WHERE evento_id = $1 AND chip_cont > 0', [E])).rows.map((r) => [r.cod, r.chip_cont])),
       movs: mv.rows.reverse().map(fmtMov),
       productos: pr.rows.map((p) => ({ id: Number(p.id), punto: p.punto, nombre: p.nombre, precio: aUnidades(p.precio), restringido: p.restringido, stock: p.stock, stockMin: p.stock_min })),
       // Alertas de stock: agotado, o en o por debajo del mínimo definido.
@@ -480,6 +492,7 @@ function crearApp(pool, opciones = {}) {
       id: Number(e.id), nombre: e.nombre, lugar: e.lugar || '', moneda: e.moneda,
       inicio: new Date(e.inicio).getTime(), fin: e.fin ? new Date(e.fin).getTime() : null, abrio: e.abrio, cerro: e.cerro,
       limCobro: aUnidades(e.lim_cobro || 0), pol: { devolver: e.pol_devolver, mantener: e.pol_mantener, cerrar: e.pol_cerrar },
+      sinRed: { cobro: aUnidades(e.off_cobro || 0), total: aUnidades(e.off_total || 0), horas: e.off_horas || 0 }, soloManilla: !!e.solo_manilla, prueba: !!e.prueba,
       vence: e.vence, venceEn: e.vence_en ? new Date(e.vence_en).getTime() : null, vencido: e.vencido ? new Date(e.vencido).getTime() : null,
       ipass: e.ipass_id ? { id: e.ipass_id, org: e.ipass_org || '', estado: e.ipass_estado || '', activo: !!e.ipass_activo,
         sync: e.ipass_sync ? new Date(e.ipass_sync).getTime() : null, funciones: e.funciones || [] } : null,
@@ -525,8 +538,8 @@ function crearApp(pool, opciones = {}) {
         await c.query('INSERT INTO productos (evento_id, punto, nombre, precio, restringido, stock, stock_min, creado) SELECT $1, punto, nombre, precio, restringido, stock, stock_min, creado FROM productos WHERE evento_id = $2', [id, o]);
         await c.query('INSERT INTO tipos (evento_id, nombre, tope_diario, restringido, credito, creado) SELECT $1, nombre, tope_diario, restringido, credito, creado FROM tipos WHERE evento_id = $2', [id, o]);
         await c.query('INSERT INTO metodos (evento_id, nombre, creado) SELECT $1, nombre, creado FROM metodos WHERE evento_id = $2', [id, o]);
-        await c.query('UPDATE eventos SET lim_cobro = $2, pol_devolver = $3, pol_mantener = $4, pol_cerrar = $5, vence = $6 WHERE id = $1',
-          [id, copiar.lim_cobro, copiar.pol_devolver, copiar.pol_mantener, copiar.pol_cerrar, copiar.vence]);
+        await c.query('UPDATE eventos SET lim_cobro = $2, pol_devolver = $3, pol_mantener = $4, pol_cerrar = $5, vence = $6, off_cobro = $7, off_total = $8, off_horas = $9, solo_manilla = $10 WHERE id = $1',
+          [id, copiar.lim_cobro, copiar.pol_devolver, copiar.pol_mantener, copiar.pol_cerrar, copiar.vence, copiar.off_cobro, copiar.off_total, copiar.off_horas, copiar.solo_manilla]);
         await c.query('INSERT INTO usuarios_eventos (usuario_id, evento_id) SELECT usuario_id, $1 FROM usuarios_eventos WHERE evento_id = $2 ON CONFLICT DO NOTHING', [id, o]);
       }
       await auditar(req.u.nombre, 'Creó evento', nombre + (copiar ? ` (configuración copiada de ${copiar.nombre})` : ''), c, id);
@@ -549,6 +562,21 @@ function crearApp(pool, opciones = {}) {
     if (b.lugar !== undefined) poner('lugar', opcional(b.lugar, 80), 'lugar');
     if (b.moneda !== undefined) poner('moneda', texto(b.moneda, 'La moneda', 5), 'moneda');
     if (b.limCobro !== undefined) poner('lim_cobro', aCentavosOpc(b.limCobro), 'monto máximo por cobro (centavos)');
+    if (b.sinRed) {
+      if (b.sinRed.cobro !== undefined) poner('off_cobro', aCentavosOpc(b.sinRed.cobro), 'máximo por cobro sin internet (centavos)');
+      if (b.sinRed.total !== undefined) poner('off_total', aCentavosOpc(b.sinRed.total), 'máximo por manilla sin internet (centavos)');
+      if (b.sinRed.horas !== undefined) {
+        const x = Number(b.sinRed.horas || 0);
+        if (!Number.isInteger(x) || x < 0 || x > 72) throw new Fallo(400, 'Las horas sin internet deben ser un número entero de 0 a 72.');
+        poner('off_horas', x, 'horas sin internet');
+      }
+    }
+    if (typeof b.soloManilla === 'boolean') poner('solo_manilla', b.soloManilla, 'cobrar solo con la manilla');
+    if (typeof b.prueba === 'boolean' && b.prueba !== ev.prueba) {
+      // Volver a «prueba» permitiría borrar ventas reales: solo si todavía no hay movimientos.
+      if (b.prueba && (await pool.query('SELECT 1 FROM movimientos WHERE evento_id = $1 LIMIT 1', [ev.id])).rowCount) throw new Fallo(409, 'Este evento ya tiene movimientos: no puede volver a ser de prueba.');
+      poner('prueba', b.prueba, 'evento de prueba');
+    }
     if (b.pol) for (const k of ['devolver', 'mantener', 'cerrar']) if (typeof b.pol[k] === 'boolean') poner('pol_' + k, b.pol[k], 'permite ' + k);
     if (b.vence !== undefined) {
       if (!VENCE.includes(b.vence)) throw new Fallo(400, 'Política de vencimiento no válida.');
@@ -896,6 +924,7 @@ function crearApp(pool, opciones = {}) {
       // Si después del cobro el saldo se devolvió, se traspasó o venció, la manilla puede ser de otra persona: no se le abona.
       const despues = await c.query("SELECT tipo FROM movimientos WHERE evento_id = $1 AND cod = $2 AND id > $3 AND tipo IN ('Devolución','Traspaso','Vencimiento') LIMIT 1", [E, m.cod, id]);
       if (despues.rowCount) throw new Fallo(409, `Después de este cobro la manilla #${m.cod} tuvo un movimiento de ${despues.rows[0].tipo.toLowerCase()}; no se puede anular desde aquí. Resuélvelo en caja con un ajuste.`);
+      if (man.titular_t && new Date(man.titular_t) > new Date(m.t)) throw new Fallo(409, `Después de este cobro la manilla #${m.cod} se entregó a otra persona; no se puede anular desde aquí. Resuélvelo en caja con un ajuste.`);
       const monto = -Number(m.monto), cort = -Number(m.cort || 0);
       const u = await c.query('UPDATE manillas SET saldo = saldo + $3, cortesia = cortesia + $4 WHERE evento_id = $1 AND cod = $2 RETURNING saldo, cortesia', [E, m.cod, monto, cort]);
       await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,cort,punto,op,anula,motivo) VALUES ($1,'Anulación',$2,$3,$4,$5,$6,$7,$8)",
@@ -921,7 +950,7 @@ function crearApp(pool, opciones = {}) {
       const m = await manillaPara(c, E, cod);
       if (m.est === 'Disponible') throw new Fallo(409, `La manilla #${cod} no está en uso.`);
       const s = Number(m.saldo), cs = Number(m.cortesia);
-      if (s + monto < 0) throw new Fallo(409, `El ajuste deja el saldo en negativo. Saldo actual: ${aUnidades(s)}.`);
+      if (monto < 0 && s + monto < 0) throw new Fallo(409, `El ajuste deja el saldo en negativo. Saldo actual: ${aUnidades(s)}.`);
       // Un ajuste negativo descuenta primero el saldo propio y luego el crédito incluido.
       const cort = monto < 0 ? -Math.max(0, -monto - (s - cs)) : 0;
       const u = await c.query('UPDATE manillas SET saldo = saldo + $3, cortesia = cortesia + $4 WHERE evento_id = $1 AND cod = $2 RETURNING saldo, cortesia', [E, cod, monto, cort]);
@@ -1258,6 +1287,8 @@ function crearApp(pool, opciones = {}) {
 
   // Borra todos los datos de todos los eventos y deja un evento vacío.
   app.post('/api/reset', puede('configurar', false), h(async (req, res) => {
+    const real = (await pool.query('SELECT nombre FROM eventos e WHERE NOT prueba AND EXISTS (SELECT 1 FROM movimientos m WHERE m.evento_id = e.id) LIMIT 1')).rows[0];
+    if (real) throw new Fallo(409, `No se puede borrar todo: «${real.nombre}» es un evento real con movimientos.`);
     await tx(async (c) => {
       await c.query('TRUNCATE movimientos, manillas, puntos_usuarios, productos, puntos, tipos, metodos, turnos, usuarios_eventos RESTART IDENTITY');
       await c.query("DELETE FROM usuarios WHERE id NOT IN ('u1','u2','u3','u4','u5')");
@@ -1266,7 +1297,7 @@ function crearApp(pool, opciones = {}) {
       await c.query('ALTER SEQUENCE eventos_id_seq RESTART');
       await c.query(`UPDATE config SET moneda='Bs', pol_devolver=TRUE, pol_mantener=TRUE, pol_cerrar=TRUE, lim_cobro=0,
         marca_nombre=DEFAULT, marca_lema=DEFAULT, marca_color=DEFAULT, marca_logo=NULL WHERE id = 1`);
-      const ev = (await c.query(`INSERT INTO eventos (nombre, abrio, secreto) VALUES ('Evento inicial', $1,
+      const ev = (await c.query(`INSERT INTO eventos (prueba, nombre, abrio, secreto) VALUES (TRUE, 'Evento inicial', $1,
         md5(random()::text || clock_timestamp()::text) || md5(clock_timestamp()::text || random()::text)) RETURNING id`, [req.u.nombre])).rows[0].id;
       await c.query('INSERT INTO usuarios_eventos (usuario_id, evento_id) SELECT id, $1 FROM usuarios', [ev]);
       await c.query('UPDATE sesiones SET evento_id = $1', [ev]);
@@ -1396,7 +1427,7 @@ function crearApp(pool, opciones = {}) {
       const ya = (await c.query('SELECT cod FROM manillas WHERE evento_id = $1 AND entrada = $2', [E, entrada])).rows[0];
       if (ya) throw new Fallo(409, `Esa entrada ya se canjeó por la manilla #${ya.cod}.`);
     }
-    await c.query("UPDATE manillas SET est='Activa', cli=$3, doc=$4, tel=$5, tipo=$6, entrada=$7 WHERE evento_id = $1 AND cod = $2", [E, cod, t.cli, t.doc, t.tel, tipo, entrada]);
+    await c.query("UPDATE manillas SET est='Activa', titular_t=now(), cli=$3, doc=$4, tel=$5, tipo=$6, entrada=$7 WHERE evento_id = $1 AND cod = $2", [E, cod, t.cli, t.doc, t.tel, tipo, entrada]);
     const s = credito > 0 ? await darCredito(c, req, cod, credito, `Crédito incluido (${tipo})`) : { saldo: 0, cortesia: 0 };
     await aud(req, entrada ? 'Canjeó entrada iPass' : 'Activó manilla', `#${cod}${t.cli ? ' · ' + t.cli : ''}${tipo ? ' · ' + tipo : ''}${entrada ? ' · entrada ' + entrada : ''}${credito ? ' · crédito incluido ' + aUnidades(credito) : ''}`, c);
     return saldoInfo(s);
@@ -1409,6 +1440,29 @@ function crearApp(pool, opciones = {}) {
   }));
 
   // Canje: la entrada de iPass (QR) se cambia por una manilla. iPass confirma la entrada y da el titular.
+  // Consulta una entrada antes de canjearla (no la usa): la app la muestra para que la cajera confirme que leyó la correcta.
+  app.get('/api/entradas/consultar', puede('manillas'), h(async (req, res) => {
+    const E = evId(req);
+    let leido = String(req.query.codigo ?? '').trim();
+    const tk = /^TK1\.([^.]+)\./.exec(leido);
+    if (tk) leido = tk[1];
+    if (!leido || leido.length > 300) throw new Fallo(400, 'Lee o escribe el código de la entrada.');
+    let codigo, tipo = null, titular = '';
+    if (req.ev.ipass_id) {
+      const r = await pedirIpass(`/api/integracion/cashless/entradas/${encodeURIComponent(leido)}?evento=${encodeURIComponent(req.ev.ipass_id)}`);
+      const b = r.body || {};
+      if (r.status === 404 || (r.status === 200 && b.valida === false)) throw new Fallo(409, `Entrada no válida: ${String(b.motivo || 'no existe en iPass').slice(0, 80)}.`);
+      if (r.status !== 200 || b.valida !== true || !b.codigo) throw new Fallo(502, 'iPass respondió algo inesperado. Intenta de nuevo.');
+      codigo = String(b.codigo).slice(0, 60); tipo = b.tipoEntrada || null; titular = String(b.titular?.nombre || '').slice(0, 80);
+    } else {
+      const e = (await pool.query('SELECT codigo, tipo, titular FROM entradas WHERE evento_id = $1 AND upper(codigo) = upper($2)', [E, leido])).rows[0];
+      if (!e) throw new Fallo(409, 'Entrada no válida: no está en la lista de entradas de este evento.');
+      codigo = e.codigo; tipo = e.tipo || null; titular = e.titular || '';
+    }
+    const ya = (await pool.query('SELECT cod FROM manillas WHERE evento_id = $1 AND entrada = $2', [E, codigo])).rows[0];
+    res.json({ leido, codigo, tipo, titular, canjeada: ya ? ya.cod : null });
+  }));
+
   app.post('/api/manillas/:cod/canjear', puede('manillas'), h(async (req, res) => {
     abierto(req);
     const cod = normCod(req.params.cod), E = evId(req);
@@ -1529,7 +1583,7 @@ function crearApp(pool, opciones = {}) {
         const ok = await c.query('SELECT 1 FROM tipos WHERE evento_id = $1 AND nombre = $2', [E, tipo]);
         if (!ok.rowCount) throw new Fallo(400, 'Ese tipo de cliente no existe en este evento.');
       }
-      await c.query('UPDATE manillas SET cli=$3, doc=$4, tel=$5, tipo=COALESCE($6, tipo) WHERE evento_id = $1 AND cod = $2', [E, cod, t.cli, t.doc, t.tel, tipo]);
+      await c.query('UPDATE manillas SET titular_t=now(), cli=$3, doc=$4, tel=$5, tipo=COALESCE($6, tipo) WHERE evento_id = $1 AND cod = $2', [E, cod, t.cli, t.doc, t.tel, tipo]);
       await aud(req, 'Reasignó manilla', `#${cod} · de ${m.cli || 'sin nombre'}${m.doc ? ' (' + m.doc + ')' : ''} a ${t.cli}${t.doc ? ' (' + t.doc + ')' : ''} · saldo ${aUnidades(m.saldo)} · motivo: ${motivo}`, c);
       return { anterior: m.cli, saldo: aUnidades(m.saldo) };
     });
@@ -1543,6 +1597,74 @@ function crearApp(pool, opciones = {}) {
     if (s.length < 8 || s.length > 20) throw new Fallo(400, 'Número de chip no válido.');
     return s;
   };
+  async function operaChip(req) {
+    const u = await usuario(req);
+    if (!OPERA_CHIP.includes(u.rol)) throw new Fallo(403, 'Tu perfil no tiene permiso para esta acción.');
+    return eventoRequerido(req);
+  }
+  async function manillaDeChip(c, E, uid) {
+    const m = (await c.query('SELECT * FROM manillas WHERE evento_id = $1 AND chip = $2 FOR UPDATE', [E, uid])).rows[0];
+    if (!m) throw new Fallo(404, 'Este chip no está vinculado a ninguna manilla de este evento. Vincúlalo en caja.');
+    return m;
+  }
+  // Compara lo que trae el chip con el servidor y da el saldo real de la manilla:
+  // - el chip puede llevar operaciones hechas sin internet que aún no llegan aquí: su saldo manda, y se le suma lo que
+  //   el chip todavía no conoce (recargas, cobros o ajustes hechos sin la manilla en la mano);
+  // - un chip vacío, de formato anterior, de antes de una baja o recién activado se graba de cero con lo del servidor.
+  async function conciliarChip(c, ev, m, uid, hex, forzar = false) {
+    const E = Number(ev.id), servidor = { saldo: Number(m.saldo), cont: m.chip_cont, gastado: 0, dia: 0 };
+    if (forzar) return servidor;
+    const propio = hex && eventoDeBloque(hex) === E;
+    const d = propio ? leerBloque(hex, claveChip(ev.secreto), uid) : null;
+    if (propio && !d) throw new Fallo(409, 'Los datos del chip no son válidos (modificados o copiados de otro chip).', { chip: 'invalido' });
+    if (!d || d.cod !== m.cod) {
+      if (m.chip_t && m.est !== 'Disponible') throw new Fallo(409, `El chip de la manilla #${m.cod} está vacío, pero ya tenía saldo grabado. Un supervisor o la caja debe volver a grabarlo desde «Leer manilla».`, { chip: 'vacio', cod: m.cod });
+      return servidor;
+    }
+    if (masViejo(d.cont, m.chip_cont)) throw new Fallo(409, `El chip de la manilla #${m.cod} trae datos más viejos que los últimos registrados (posible copia). Revísala con un supervisor.`, { chip: 'copia', cod: m.cod });
+    const baja = m.baja_t ? Math.floor(new Date(m.baja_t).getTime() / 1000) : null;
+    if (d.ver < 3 || (baja != null && d.t < baja) || (d.est === 'Disponible') !== (m.est === 'Disponible')) return { ...servidor, cont: d.cont };
+    const x = (await c.query('SELECT COALESCE(SUM(monto), 0) AS suma FROM movimientos WHERE evento_id = $1 AND cod = $2 AND id > $3 AND NOT chip', [E, m.cod, d.mov])).rows[0];
+    return { saldo: Math.max(0, d.saldo + Number(x.suma)), cont: d.cont, gastado: d.gastado, dia: d.dia };
+  }
+  const gastadoHoy = async (c, E, cod, zona) => Number((await c.query(`SELECT COALESCE(SUM(-monto),0) AS g FROM movimientos WHERE evento_id = $1 AND cod = $2 AND tipo IN ('Cobro','Anulación')
+    AND t >= (date_trunc('day', now() AT TIME ZONE $3) AT TIME ZONE $3)`, [E, cod, zona])).rows[0].g);
+  // Lo que la app debe dejar grabado en el chip (montos en centavos). La app lo firma y sube el contador en 1.
+  async function datosParaChip(c, ev, cod, saldo, leido) {
+    const E = Number(ev.id), zona = (await c.query('SELECT zona FROM config WHERE id = 1')).rows[0].zona;
+    const m = (await c.query(`SELECT m.est, COALESCE(t.tope_diario, 0) AS tope, COALESCE(t.restringido, FALSE) AS restringido,
+        (SELECT COALESCE(MAX(id), 0) FROM movimientos WHERE evento_id = $1 AND cod = $2) AS hasta, (now() AT TIME ZONE $3)::date - DATE '1970-01-01' AS dia
+      FROM manillas m LEFT JOIN tipos t ON t.evento_id = m.evento_id AND t.nombre = m.tipo WHERE m.evento_id = $1 AND m.cod = $2`, [E, cod, zona])).rows[0];
+    const hoy = await gastadoHoy(c, E, cod, zona);
+    return { cod, est: m.est, saldo: Math.max(0, saldo), cont: leido.cont, mov: Number(m.hasta), restringido: m.restringido, tope: Number(m.tope),
+      dia: m.dia, gastado: Math.max(0, hoy, leido.dia === m.dia ? leido.gastado : 0) };
+  }
+  // La app avisa que el chip quedó grabado: con qué contador y hasta qué movimiento refleja.
+  async function chipGrabado(c, E, cod, b) {
+    const cont = Math.floor(Number(b.cont)), mov = Math.floor(Number(b.mov)) || 0;
+    if (!(cont >= 0 && cont <= 0xFFFF)) return;
+    const m = (await c.query('SELECT chip_cont FROM manillas WHERE evento_id = $1 AND cod = $2', [E, cod])).rows[0];
+    await c.query('UPDATE manillas SET chip_cont = $3, chip_t = now(), chip_mov = GREATEST(chip_mov, $4) WHERE evento_id = $1 AND cod = $2', [E, cod, masViejo(cont, m.chip_cont) ? m.chip_cont : cont, mov]);
+  }
+
+  // Leer una manilla con internet: su ficha corta y, en «chip», lo que debe quedar grabado.
+  // forzar: vuelve a grabar el chip con el saldo del servidor (chip vacío, recién vinculado o recién canjeado).
+  app.post('/api/chip/leer', h(async (req, res) => {
+    const ev = await operaChip(req), E = Number(ev.id), uid = normChip(req.body.uid), forzar = req.body.forzar === true;
+    if (forzar && !PERMISOS.manillas.includes(req.u.rol)) throw new Fallo(403, 'Tu perfil no puede volver a grabar un chip.');
+    res.json(await tx(async (c) => {
+      const m = await manillaDeChip(c, E, uid);
+      const leido = await conciliarChip(c, ev, m, uid, req.body.bloque, forzar);
+      if (forzar && m.chip_t && m.est === 'Activa') await aud(req, 'Volvió a grabar un chip', `Manilla #${m.cod} · saldo ${aUnidades(m.saldo)}`, c);
+      return { cod: m.cod, est: m.est, tipo: m.tipo, cli: req.u.rol === 'punto' ? undefined : m.cli, ...saldoInfo(m), moneda: ev.moneda, chip: await datosParaChip(c, ev, m.cod, leido.saldo, leido) };
+    }));
+  }));
+  app.post('/api/chip/grabado', h(async (req, res) => {
+    const ev = await operaChip(req), E = Number(ev.id);
+    await tx(async (c) => { const m = await manillaDeChip(c, E, normChip(req.body.uid)); await chipGrabado(c, E, m.cod, req.body); });
+    res.json({ ok: true });
+  }));
+
   app.get('/api/chip/:uid', h(async (req, res) => {
     const u = await usuario(req);
     if (![...PERMISOS.cobrar, ...PERMISOS.recargar, ...PERMISOS.manillas].includes(u.rol)) throw new Fallo(403, 'Tu perfil no tiene permiso para esta acción.');
@@ -1560,7 +1682,7 @@ function crearApp(pool, opciones = {}) {
       const otra = await c.query('SELECT cod FROM manillas WHERE evento_id = $1 AND chip = $2 AND cod <> $3', [E, chip, cod]);
       if (otra.rowCount) throw new Fallo(409, `Ese chip ya está vinculado a la manilla #${otra.rows[0].cod}.`);
       if (m.chip && m.chip !== chip && !req.body.reemplazar) throw new Fallo(409, `La manilla #${cod} ya tiene otro chip vinculado.`);
-      await c.query('UPDATE manillas SET chip = $3 WHERE evento_id = $1 AND cod = $2', [E, cod, chip]);
+      await c.query('UPDATE manillas SET chip = $3, chip_t = CASE WHEN chip = $3 THEN chip_t END WHERE evento_id = $1 AND cod = $2', [E, cod, chip]);
       await aud(req, 'Vinculó un chip', `Manilla #${cod} · chip ${chip}`, c);
     });
     res.json({ cod, chip });
@@ -1571,6 +1693,7 @@ function crearApp(pool, opciones = {}) {
     const cod = normCod(req.params.cod), E = evId(req);
     const r = await tx(async (c) => {
       const m = await manillaPara(c, E, cod);
+      if (!req.ev.prueba && (await c.query('SELECT 1 FROM movimientos WHERE evento_id = $1 AND cod = $2 LIMIT 1', [E, cod])).rowCount) throw new Fallo(409, `La manilla #${cod} tiene movimientos y este es un evento real: no se borra. Usa devolver, cerrar o un ajuste.`);
       const n = (await c.query('SELECT count(*)::int AS n FROM movimientos WHERE evento_id = $1 AND cod = $2', [E, cod])).rows[0].n;
       await c.query("SELECT set_config('cashless.eliminar_manilla', 'si', true)");
       await c.query('DELETE FROM movimientos WHERE evento_id = $1 AND cod = $2', [E, cod]);
@@ -1588,11 +1711,12 @@ function crearApp(pool, opciones = {}) {
     const cod = normCod(req.params.cod), E = evId(req);
     const r = await tx(async (c) => {
       const m = await manillaPara(c, E, cod);
+      if (!req.ev.prueba && (await c.query('SELECT 1 FROM movimientos WHERE evento_id = $1 AND cod = $2 LIMIT 1', [E, cod])).rowCount) throw new Fallo(409, `La manilla #${cod} tiene movimientos y este es un evento real: no se borra. Usa devolver, cerrar o un ajuste.`);
       const n = (await c.query('SELECT count(*)::int AS n FROM movimientos WHERE evento_id = $1 AND cod = $2', [E, cod])).rows[0].n;
       await c.query("SELECT set_config('cashless.eliminar_manilla', 'si', true)");
       await c.query('DELETE FROM movimientos WHERE evento_id = $1 AND cod = $2', [E, cod]);
       await c.query("SELECT set_config('cashless.eliminar_manilla', '', true)");
-      await c.query("UPDATE manillas SET est = 'Disponible', cli = '', doc = '', tel = '', tipo = '', saldo = 0, cortesia = 0, entrada = NULL WHERE evento_id = $1 AND cod = $2", [E, cod]);
+      await c.query("UPDATE manillas SET est = 'Disponible', cli = '', doc = '', tel = '', tipo = '', saldo = 0, cortesia = 0, entrada = NULL, baja_t = now(), chip_t = NULL WHERE evento_id = $1 AND cod = $2", [E, cod]);
       await aud(req, 'Borró datos de manilla', `#${cod} · estaba ${m.est} · saldo ${aUnidades(Number(m.saldo))}${m.entrada ? ' · entrada ' + m.entrada + ' liberada' : ''} · ${n} movimiento(s) borrado(s)`, c);
       return { cod, movimientos: n, entrada: m.entrada || null };
     });
@@ -1604,7 +1728,7 @@ function crearApp(pool, opciones = {}) {
     await tx(async (c) => {
       const m = await manillaPara(c, E, cod);
       if (m.est !== 'Activa') throw new Fallo(409, `Solo se puede bloquear una manilla activa.`);
-      await c.query("UPDATE manillas SET est='Bloqueada' WHERE evento_id = $1 AND cod = $2", [E, cod]);
+      await c.query("UPDATE manillas SET est='Bloqueada', baja_t=now() WHERE evento_id = $1 AND cod = $2", [E, cod]);
       await aud(req, 'Bloqueó manilla', `#${cod}${req.body.motivo ? ' · ' + opcional(req.body.motivo, 120) : ''}`, c);
     });
     res.json({ cod });
@@ -1617,7 +1741,7 @@ function crearApp(pool, opciones = {}) {
     await tx(async (c) => {
       const m = await manillaPara(c, E, cod);
       if (m.est !== 'Bloqueada') throw new Fallo(409, 'Solo se puede desbloquear una manilla bloqueada.');
-      await c.query("UPDATE manillas SET est='Activa' WHERE evento_id = $1 AND cod = $2", [E, cod]);
+      await c.query("UPDATE manillas SET est='Activa', baja_t=NULL WHERE evento_id = $1 AND cod = $2", [E, cod]);
       await aud(req, 'Desbloqueó manilla', `#${cod}`, c);
     });
     res.json({ cod });
@@ -1629,7 +1753,8 @@ function crearApp(pool, opciones = {}) {
       const m = await manillaPara(c, E, cod);
       if (m.est !== 'Cerrada') throw new Fallo(409, 'Solo se puede liberar una manilla cerrada.');
       if (Number(m.saldo) > 0) throw new Fallo(409, 'La manilla tiene saldo: devuélvelo antes de liberarla.');
-      await c.query("UPDATE manillas SET est='Disponible', cli='', doc='', tel='', tipo='', saldo=0, cortesia=0 WHERE evento_id = $1 AND cod = $2", [E, cod]);
+      if (Number(m.saldo) < 0) throw new Fallo(409, 'La manilla tiene saldo negativo: falta subir una recarga o hace falta un ajuste.');
+      await c.query("UPDATE manillas SET est='Disponible', cli='', doc='', tel='', tipo='', saldo=0, cortesia=0, baja_t=now() WHERE evento_id = $1 AND cod = $2", [E, cod]);
     });
     res.json({ cod });
   }));
@@ -1648,9 +1773,9 @@ function crearApp(pool, opciones = {}) {
       if (n.est !== 'Disponible') throw new Fallo(409, 'La nueva manilla debe estar disponible.');
       const s = Number(o.saldo), cs = Number(o.cortesia);
       // La entrada de iPass pasa a la manilla nueva (primero se libera de la vieja: es única por evento).
-      await c.query("UPDATE manillas SET est='Cerrada', saldo=0, cortesia=0, entrada=NULL WHERE evento_id = $1 AND cod = $2", [E, vieja]);
-      await c.query("UPDATE manillas SET est='Activa', cli=$3, doc=$4, tel=$5, tipo=$6, saldo=$7, cortesia=$8, entrada=$9 WHERE evento_id = $1 AND cod = $2", [E, nueva, o.cli, o.doc, o.tel, o.tipo, s, cs, o.entrada]);
-      if (s > 0) {
+      await c.query("UPDATE manillas SET est='Cerrada', saldo=0, cortesia=0, entrada=NULL, baja_t=now() WHERE evento_id = $1 AND cod = $2", [E, vieja]);
+      await c.query("UPDATE manillas SET est='Activa', titular_t=now(), cli=$3, doc=$4, tel=$5, tipo=$6, saldo=$7, cortesia=$8, entrada=$9 WHERE evento_id = $1 AND cod = $2", [E, nueva, o.cli, o.doc, o.tel, o.tipo, s, cs, o.entrada]);
+      if (s !== 0) {
         await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,cort,punto,op) VALUES ($1,'Traspaso',$2,$3,$4,'Caja',$5),($1,'Traspaso',$6,$7,$8,'Caja',$5)",
           [E, vieja, -s, -cs, req.u.nombre, nueva, s, cs]);
       }
@@ -1661,103 +1786,191 @@ function crearApp(pool, opciones = {}) {
   }));
 
   // ---------- dinero ----------
-  app.post('/api/recargas', puede('recargar'), h(async (req, res) => {
-    const cod = normCod(req.body.cod), monto = aCentavos(req.body.monto), E = evId(req);
-    const metodo = texto(req.body.metodo, 'El método de recarga', 40);
-    const idem = req.body.idem ? String(req.body.idem).slice(0, 80) : null;
-    const r = await tx(async (c) => {
-      // Reintento de una recarga ya registrada (doble clic o corte de conexión): no se vuelve a cargar.
-      if (idem) {
-        const prev = (await c.query("SELECT id, t, cod, monto, met, evento_id FROM movimientos WHERE idem = $1 AND tipo = 'Recarga'", [idem])).rows[0];
-        if (prev) {
-          const s = Number((await c.query('SELECT saldo FROM manillas WHERE evento_id = $1 AND cod = $2', [prev.evento_id, prev.cod])).rows[0].saldo);
-          return { repetido: true, id: Number(prev.id), t: new Date(prev.t).getTime(), monto: aUnidades(prev.monto), metodo: prev.met, antes: aUnidades(s - Number(prev.monto)), saldo: aUnidades(s) };
-        }
-      }
-      abierto(req);
-      const ok = await c.query('SELECT 1 FROM metodos WHERE evento_id = $1 AND nombre = $2', [E, metodo]);
-      if (!ok.rowCount) throw new Fallo(400, 'Ese método de recarga no existe.');
-      // Punto de recarga opcional (si no se indica, queda como "Caja").
-      const pr = req.body.punto ? (await puntoPara(c, req, texto(req.body.punto, 'El punto', 40), ['recarga'], 'recarga')).nombre : 'Caja';
-      const turno = await turnoRequerido(c, req);
-      const m = await manillaPara(c, E, cod);
-      if (m.est !== 'Activa') throw new Fallo(409, `La manilla #${cod} no está activa (${m.est.toLowerCase()}).`);
-      const u = await c.query('UPDATE manillas SET saldo = saldo + $3 WHERE evento_id = $1 AND cod = $2 RETURNING saldo, cortesia', [E, cod, monto]);
-      const ins = await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,punto,op,met,turno_id,idem) VALUES ($1,'Recarga',$2,$3,$8,$4,$5,$6,$7) RETURNING id, t", [E, cod, monto, req.u.nombre, metodo, turno ? turno.id : null, idem, pr]);
-      return { id: Number(ins.rows[0].id), t: new Date(ins.rows[0].t).getTime(), monto: aUnidades(monto), metodo, antes: aUnidades(m.saldo), ...saldoInfo(u.rows[0]) };
-    });
-    res.status(201).json({ cod, ...r });
-  }));
-
-  app.post('/api/cobros', puede('cobrar'), h(async (req, res) => {
-    const cod = normCod(req.body.cod), E = evId(req);
-    const punto = texto(req.body.punto, 'El punto de venta', 40);
-    // Con productos, el servidor calcula el total con los precios guardados (no confía en el monto enviado).
-    let monto, detalle = null, restringidos = [];
-    if (Array.isArray(req.body.items) && req.body.items.length) {
-      const pedidos = new Map();
-      for (const it of req.body.items.slice(0, 50)) {
-        const id = Number(it.id), cant = Math.floor(Number(it.cant));
-        if (!id || !(cant >= 1) || cant > 999) throw new Fallo(400, 'Cantidad de producto no válida.');
-        pedidos.set(id, (pedidos.get(id) || 0) + cant);
-      }
-      const { rows } = await pool.query('SELECT id, nombre, precio, restringido FROM productos WHERE evento_id = $1 AND punto = $2 AND id = ANY($3::bigint[])', [E, punto, [...pedidos.keys()]]);
-      if (rows.length !== pedidos.size) throw new Fallo(400, 'Algún producto no existe en este punto de venta.');
-      detalle = rows.map((p) => ({ id: Number(p.id), nombre: p.nombre, cant: pedidos.get(Number(p.id)), precio: aUnidades(p.precio) }));
-      restringidos = rows.filter((p) => p.restringido).map((p) => p.nombre);
-      monto = rows.reduce((a, p) => a + Number(p.precio) * pedidos.get(Number(p.id)), 0);
-    } else {
-      monto = aCentavos(req.body.monto);
+  // Hay dos formas de registrar una recarga o un cobro:
+  // - normal: el servidor decide. Si algo no cumple, se rechaza y no pasa nada.
+  // - hecha sin internet (offline): el chip ya cambió y el producto o el dinero ya se entregó. Se registra siempre que se
+  //   pueda, y lo que no cumplió alguna regla queda como incidencia para revisar. Si no se puede registrar, también.
+  const esOffline = (b) => b.offline === true || b.chip === true;
+  async function manillaDelPedido(c, x, b, off) {
+    const E = evId(x);
+    if (!off && b.uid) return manillaDeChip(c, E, normChip(b.uid));
+    return manillaPara(c, E, normCod(b.cod));
+  }
+  // Hora en que se hizo: la que manda la app si es razonable (hasta 7 días atrás).
+  function horaHecho(b) {
+    const t = Number(b.t), ahora = Date.now() / 1000;
+    return t > ahora - 7 * 86400 && t < ahora + 300 ? new Date(Math.min(t, ahora) * 1000) : new Date();
+  }
+  // Lo que impide registrar una operación hecha sin internet: la manilla ya no es de la misma persona o su saldo ya se entregó.
+  function offlinePosible(x, m, hecho) {
+    if (x.ev.vencido) throw new Fallo(409, 'El saldo del evento ya venció.');
+    if (!['Activa', 'Bloqueada'].includes(m.est)) throw new Fallo(409, `La manilla #${m.cod} está ${m.est.toLowerCase()}: su saldo ya se devolvió o se traspasó.`);
+    if (m.titular_t && hecho.getTime() < new Date(m.titular_t).getTime() - 60000) throw new Fallo(409, `La operación es de antes de entregar la manilla #${m.cod} a su titular actual.`);
+  }
+  async function guardarIncidencia(c, x, ruta, b, registrada, motivo, cod, monto) {
+    await c.query(`INSERT INTO incidencias (evento_id, hecho_t, idem, ruta, registrada, cod, monto, punto, usuario_id, op, equipo, motivo, datos)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT DO NOTHING`,
+      [evId(x), horaHecho(b), b.idem ? String(b.idem).slice(0, 80) : null, ruta, registrada, cod ?? opcional(b.cod, 20), monto, opcional(b.punto, 40), x.u.id, x.u.nombre,
+        opcional(b.equipo, 40), String(motivo).slice(0, 500), JSON.stringify(b)]);
+  }
+  const montoSeguro = (b) => {
+    const n = Math.round(Number(b.monto ?? (Array.isArray(b.items) ? b.items.reduce((a, i) => a + Number(i?.precio || 0) * Number(i?.cant || 0), 0) : 0)) * 100);
+    return Number.isFinite(n) && Math.abs(n) < 1e12 ? n : 0;
+  };
+  // Reintento de algo ya registrado: se devuelve el mismo resultado. El mismo identificador con otros datos es un error.
+  async function yaRegistrada(c, x, tipo, idem, cod, monto, off, b, reglas) {
+    const prev = (await c.query('SELECT id, t, cod, monto, met, evento_id, chip FROM movimientos WHERE idem = $1 AND tipo = $2', [idem, tipo])).rows[0];
+    if (!prev) return null;
+    const p = Math.abs(Number(prev.monto));
+    if (Number(prev.evento_id) !== evId(x) || prev.cod !== cod || p !== monto) throw new Fallo(409, 'Ese identificador ya se usó en otra operación.');
+    const s = (await c.query('SELECT saldo, cortesia, chip_mov FROM manillas WHERE evento_id = $1 AND cod = $2', [prev.evento_id, prev.cod])).rows[0];
+    if (off && !prev.chip) {
+      // Se registró aquí pero la respuesta no llegó, y la app lo hizo en el chip: se marca para no aplicarlo dos veces.
+      await c.query('UPDATE movimientos SET chip = TRUE WHERE id = $1', [prev.id]);
+      if (Number(s.chip_mov) >= Number(prev.id)) reglas.push('El chip pudo aplicar esta operación dos veces (se cortó la respuesta). Compara el saldo del chip con el del servidor.');
+      await chipGrabado(c, evId(x), prev.cod, b);
     }
-    const idem = req.body.idem ? String(req.body.idem).slice(0, 80) : null;
-    const bajos = [];
-    const r = await tx(async (c) => {
-      // Si este cobro ya se registró (reintento por corte de conexión), se devuelve el mismo resultado.
-      if (idem) {
-        const prev = await c.query("SELECT id, cod, monto, evento_id FROM movimientos WHERE idem = $1 AND tipo = 'Cobro'", [idem]);
-        if (prev.rows[0]) {
-          const s = await c.query('SELECT saldo, cortesia FROM manillas WHERE evento_id = $1 AND cod = $2', [prev.rows[0].evento_id, prev.rows[0].cod]);
-          const saldo = Number(s.rows[0].saldo);
-          return { repetido: true, id: Number(prev.rows[0].id), monto: aUnidades(-prev.rows[0].monto), antes: aUnidades(saldo - Number(prev.rows[0].monto)), ...saldoInfo(s.rows[0]) };
-        }
+    const saldo = Number(s.saldo);
+    return { repetido: true, cod: prev.cod, id: Number(prev.id), t: new Date(prev.t).getTime(), monto: aUnidades(p), metodo: prev.met || undefined, antes: aUnidades(saldo - Number(prev.monto)), ...saldoInfo(s) };
+  }
+  // Ejecuta una recarga o un cobro y, si fue sin internet, deja las incidencias que correspondan.
+  async function registrarOperacion(x, ruta, b, fn) {
+    const off = esOffline(b);
+    if (b.evento != null && Number(b.evento) !== evId(x)) throw new Fallo(409, 'Esta operación es de otro evento.', { elegirEvento: true });
+    try {
+      return await tx(async (c) => {
+        const reglas = [];
+        const r = await fn(c, off, (msg) => { if (!off) throw new Fallo(409, msg); reglas.push(msg); }, reglas);
+        if (reglas.length) await guardarIncidencia(c, x, ruta, b, true, reglas.join(' '), r.cod, Math.round(r.monto * 100));
+        return { ...r, incidencia: reglas.length ? reglas.join(' ') : undefined };
+      });
+    } catch (e) {
+      const negocio = e instanceof Fallo || e.code === '23514';
+      if (!off || x.reintento || !negocio) throw e;
+      const motivo = e instanceof Fallo ? e.message : 'Operación no válida para el saldo.';
+      await guardarIncidencia(pool, x, ruta, b, false, motivo, null, montoSeguro(b));
+      return { noRegistrada: motivo };
+    }
+  }
+
+  function hacerRecarga(x, b) {
+    const E = evId(x), idem = b.idem ? String(b.idem).slice(0, 80) : null;
+    return registrarOperacion(x, 'recargas', b, async (c, off, regla, reglas) => {
+      const monto = aCentavos(b.monto), metodo = texto(b.metodo, 'El método de recarga', 40);
+      const m = await manillaDelPedido(c, x, b, off), cod = m.cod;
+      const prev = idem ? await yaRegistrada(c, x, 'Recarga', idem, cod, monto, off, b, reglas) : null;
+      if (prev) return prev;
+      if (x.ev.fin) { if (off) regla('El evento ya estaba cerrado.'); else abierto(x); }
+      const ok = await c.query('SELECT 1 FROM metodos WHERE evento_id = $1 AND nombre = $2', [E, metodo]);
+      if (!ok.rowCount) { if (off) regla(`El método «${metodo}» ya no existe.`); else throw new Fallo(400, 'Ese método de recarga no existe.'); }
+      // Punto de recarga opcional (si no se indica, queda como "Caja").
+      let pr = 'Caja', turno = null;
+      if (b.punto) {
+        pr = texto(b.punto, 'El punto', 40);
+        try { pr = (await puntoPara(c, x, pr, ['recarga'], 'recarga')).nombre; } catch (e) { if (!off) throw e; regla(e.message); }
       }
-      abierto(req);
-      await puntoPara(c, req, punto, ['venta'], 'venta');
-      const m = await manillaPara(c, E, cod);
-      if (m.est !== 'Activa') throw new Fallo(409, `Manilla #${cod} ${m.est.toLowerCase()}.`);
-      // Un cobro hecho sin internet ya se validó contra el saldo firmado del chip: se acepta aunque el servidor aún no
-      // tenga recargas de otros equipos que siguen sin sincronizar.
-      const offline = req.body.offline === true;
-      if (!offline && Number(m.saldo) < monto) throw new Fallo(409, `Saldo insuficiente. Saldo: ${aUnidades(m.saldo)}.`);
+      try { turno = await turnoRequerido(c, x); } catch (e) { if (!off) throw e; regla('Se recargó sin un turno de caja abierto: este dinero no está en ningún arqueo.'); }
+      const hecho = off ? horaHecho(b) : null; // null: la hora de la base
+      let leido = null;
+      if (off) {
+        offlinePosible(x, m, hecho);
+        if (m.est === 'Bloqueada') regla('La manilla estaba bloqueada.');
+      } else {
+        if (m.est !== 'Activa') throw new Fallo(409, `La manilla #${cod} no está activa (${m.est.toLowerCase()}).`);
+        if (b.uid) leido = await conciliarChip(c, x.ev, m, normChip(b.uid), b.bloque);
+      }
+      const u = await c.query('UPDATE manillas SET saldo = saldo + $3 WHERE evento_id = $1 AND cod = $2 RETURNING saldo, cortesia', [E, cod, monto]);
+      const ins = await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,punto,op,met,turno_id,idem,chip,t) VALUES ($1,'Recarga',$2,$3,$8,$4,$5,$6,$7,$9,COALESCE($10::timestamptz, now())) RETURNING id, t", [E, cod, monto, x.u.nombre, metodo, turno ? turno.id : null, idem, pr, off, hecho]);
+      if (off) await chipGrabado(c, E, cod, b);
+      return { cod, id: Number(ins.rows[0].id), t: new Date(ins.rows[0].t).getTime(), monto: aUnidades(monto), metodo, antes: aUnidades(leido ? leido.saldo : m.saldo), ...saldoInfo(u.rows[0]),
+        chip: leido ? await datosParaChip(c, x.ev, cod, leido.saldo + monto, leido) : undefined };
+    });
+  }
+  // 201: registrada. 202: no se pudo registrar y quedó como incidencia (solo las hechas sin internet).
+  const responder = (res, r) => res.status(r.noRegistrada ? 202 : 201).json(r);
+  app.post('/api/recargas', puede('recargar'), h(async (req, res) => responder(res, await hacerRecarga(req, req.body))));
+
+  function hacerCobro(x, b) {
+    const E = evId(x), idem = b.idem ? String(b.idem).slice(0, 80) : null;
+    return registrarOperacion(x, 'cobros', b, async (c, off, regla, reglas) => {
+      const punto = texto(b.punto, 'El punto de venta', 40), bajos = [];
+      // Con productos, el servidor calcula el total con los precios guardados (no confía en el monto enviado).
+      // Sin internet vale el precio con el que se cobró: es lo que salió del chip.
+      let monto, detalle = null;
+      const restringidos = [], avisos = [];
+      if (Array.isArray(b.items) && b.items.length) {
+        const pedidos = new Map(), enviados = new Map();
+        for (const it of b.items.slice(0, 50)) {
+          const id = Number(it.id), cant = Math.floor(Number(it.cant));
+          if (!id || !(cant >= 1) || cant > 999) throw new Fallo(400, 'Cantidad de producto no válida.');
+          pedidos.set(id, (pedidos.get(id) || 0) + cant); enviados.set(id, it);
+        }
+        const { rows } = await c.query('SELECT id, nombre, precio, restringido FROM productos WHERE evento_id = $1 AND punto = $2 AND id = ANY($3::bigint[])', [E, punto, [...pedidos.keys()]]);
+        const hay = new Map(rows.map((p) => [Number(p.id), p]));
+        monto = 0; detalle = [];
+        for (const [id, cant] of pedidos) {
+          const p = hay.get(id), e = enviados.get(id);
+          let precio = p ? Number(p.precio) : null;
+          if (off && Number(e.precio) > 0) {
+            const cobrado = aCentavos(e.precio);
+            if (p && cobrado !== precio) avisos.push(`Se cobró «${p.nombre}» a ${aUnidades(cobrado)} y su precio ahora es ${aUnidades(precio)}.`);
+            precio = cobrado;
+          }
+          if (precio == null) throw new Fallo(400, 'Algún producto no existe en este punto de venta.');
+          if (!p) avisos.push(`El producto «${opcional(e.nombre, 40) || id}» ya no existe en este punto.`);
+          if (p && p.restringido) restringidos.push(p.nombre);
+          detalle.push({ id, nombre: p ? p.nombre : opcional(e.nombre, 40) || 'Producto', cant, precio: aUnidades(precio) });
+          monto += precio * cant;
+        }
+      } else monto = aCentavos(b.monto);
+
+      const m = await manillaDelPedido(c, x, b, off), cod = m.cod;
+      const prev = idem ? await yaRegistrada(c, x, 'Cobro', idem, cod, monto, off, b, reglas) : null;
+      if (prev) return prev;
+      avisos.forEach(regla);
+      if (x.ev.fin) { if (off) regla('El evento ya estaba cerrado.'); else abierto(x); }
+      try { await puntoPara(c, x, punto, ['venta'], 'venta'); } catch (e) { if (!off) throw e; regla(e.message); }
+      const hecho = off ? horaHecho(b) : null; // null: la hora de la base
+      let leido = null;
+      if (off) {
+        offlinePosible(x, m, hecho);
+        if (m.est === 'Bloqueada') regla('La manilla estaba bloqueada.');
+        if (b.uid && m.chip && normChip(b.uid) !== m.chip) regla('El chip que pagó no es el vinculado a esta manilla.');
+      } else {
+        if (m.est !== 'Activa') throw new Fallo(409, `Manilla #${cod} ${m.est.toLowerCase()}.`);
+        if (x.ev.solo_manilla && !b.uid) throw new Fallo(409, 'En este evento solo se cobra acercando la manilla, no escribiendo su número.');
+        if (b.uid) leido = await conciliarChip(c, x.ev, m, normChip(b.uid), b.bloque);
+        const disponible = leido ? leido.saldo : Number(m.saldo);
+        if (disponible < monto) throw new Fallo(409, `Saldo insuficiente. Saldo: ${aUnidades(disponible)}.`);
+      }
       // Límites configurables: monto máximo por cobro, productos restringidos y tope diario por tipo de cliente.
       const zona = (await c.query('SELECT zona FROM config WHERE id = 1')).rows[0].zona;
-      const lim = Number(req.ev.lim_cobro);
-      if (lim > 0 && monto > lim) throw new Fallo(409, `Supera el monto máximo por cobro (${aUnidades(lim)}).`);
+      const lim = Number(x.ev.lim_cobro), limOff = Number(x.ev.off_cobro);
+      if (lim > 0 && monto > lim) regla(`Supera el monto máximo por cobro (${aUnidades(lim)}).`);
+      else if (off && limOff > 0 && monto > limOff) regla(`Supera el monto máximo por cobro sin internet (${aUnidades(limOff)}).`);
       const tp = m.tipo ? (await c.query('SELECT tope_diario, restringido FROM tipos WHERE evento_id = $1 AND nombre = $2', [E, m.tipo])).rows[0] : null;
-      if (tp && tp.restringido && restringidos.length) throw new Fallo(409, `Producto no permitido para clientes ${m.tipo}: ${restringidos.join(', ')}.`);
+      if (tp && tp.restringido && restringidos.length) regla(`Producto no permitido para clientes ${m.tipo}: ${restringidos.join(', ')}.`);
       // Con monto libre no se sabe qué se compra: si el punto vende productos restringidos, un cliente restringido debe pagar eligiendo productos.
       if (tp && tp.restringido && !detalle) {
         const hay = await c.query('SELECT 1 FROM productos WHERE evento_id = $1 AND punto = $2 AND restringido LIMIT 1', [E, punto]);
-        if (hay.rowCount) throw new Fallo(409, `Este punto vende productos restringidos: a clientes ${m.tipo} se les cobra eligiendo los productos, no con monto libre.`);
+        if (hay.rowCount) regla(`Este punto vende productos restringidos: a clientes ${m.tipo} se les cobra eligiendo los productos, no con monto libre.`);
       }
       if (tp && Number(tp.tope_diario) > 0) {
-        const g = await c.query(`SELECT COALESCE(SUM(-monto),0) AS g FROM movimientos WHERE evento_id = $1 AND cod = $2 AND tipo IN ('Cobro','Anulación')
-          AND t >= (date_trunc('day', now() AT TIME ZONE $3) AT TIME ZONE $3)`, [E, cod, zona]);
-        const gastado = Number(g.rows[0].g), queda = Number(tp.tope_diario) - gastado;
-        if (monto > queda) throw new Fallo(409, `Supera el tope diario de ${aUnidades(tp.tope_diario)} para clientes ${m.tipo}. Hoy le queda ${aUnidades(Math.max(0, queda))}.`);
+        const queda = Number(tp.tope_diario) - await gastadoHoy(c, E, cod, zona);
+        if (monto > queda) regla(`Supera el tope diario de ${aUnidades(tp.tope_diario)} para clientes ${m.tipo}. Hoy le queda ${aUnidades(Math.max(0, queda))}.`);
       }
       // Stock: se bloquean los productos y se descuenta lo vendido (sin stock definido = sin control).
       if (detalle) {
         const st = await c.query('SELECT id, nombre, stock FROM productos WHERE id = ANY($1::bigint[]) ORDER BY id FOR UPDATE', [detalle.map((d) => d.id)]);
         const cant = (id) => detalle.find((d) => d.id === Number(id)).cant;
         const sin = st.rows.filter((p) => p.stock != null && p.stock < cant(p.id));
-        if (sin.length) throw new Fallo(409, 'Sin stock suficiente: ' + sin.map((p) => `${p.nombre} (quedan ${p.stock})`).join(', ') + '.');
+        if (sin.length) regla('Sin stock suficiente: ' + sin.map((p) => `${p.nombre} (quedan ${p.stock})`).join(', ') + '.');
         for (const p of st.rows) {
           if (p.stock == null) continue;
-          const q = (await c.query('UPDATE productos SET stock = stock - $2 WHERE id = $1 RETURNING stock, stock_min', [p.id, cant(p.id)])).rows[0];
+          const q = (await c.query('UPDATE productos SET stock = GREATEST(0, stock - $2) WHERE id = $1 RETURNING stock, stock_min', [p.id, cant(p.id)])).rows[0];
           // Avisa una sola vez: cuando esta venta cruza el mínimo (o lo agota).
-          const lim = q.stock_min ?? 0, antes = q.stock + cant(p.id);
-          if (q.stock <= lim && antes > lim) {
+          const min = q.stock_min ?? 0;
+          if (q.stock <= min && p.stock > min) {
             bajos.push({ nombre: p.nombre, stock: q.stock });
             await c.query("INSERT INTO auditoria (usuario, accion, detalle, evento_id) VALUES ('Sistema', 'Alerta de stock', $1, $2)", [`${punto} · ${p.nombre}: quedan ${q.stock}${q.stock_min != null ? ' (mínimo ' + q.stock_min + ')' : ''}`, E]);
           }
@@ -1766,11 +1979,50 @@ function crearApp(pool, opciones = {}) {
       // El crédito incluido se gasta primero.
       const cort = Math.min(Number(m.cortesia), monto);
       const u = await c.query('UPDATE manillas SET saldo = saldo - $3, cortesia = cortesia - $4 WHERE evento_id = $1 AND cod = $2 RETURNING saldo, cortesia', [E, cod, monto, cort]);
-      const ins = await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,cort,punto,op,idem,detalle) VALUES ($1,'Cobro',$2,$3,$4,$5,$6,$7,$8) RETURNING id, t",
-        [E, cod, -monto, -cort, punto, req.u.nombre, idem, detalle ? JSON.stringify(detalle) : null]);
-      return { id: Number(ins.rows[0].id), t: new Date(ins.rows[0].t).getTime(), monto: aUnidades(monto), detalle, antes: aUnidades(m.saldo), stockBajo: bajos, ...saldoInfo(u.rows[0]) };
+      const ins = await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,cort,punto,op,idem,detalle,chip,t) VALUES ($1,'Cobro',$2,$3,$4,$5,$6,$7,$8,$9,COALESCE($10::timestamptz, now())) RETURNING id, t",
+        [E, cod, -monto, -cort, punto, x.u.nombre, idem, detalle ? JSON.stringify(detalle) : null, off, hecho]);
+      if (off) await chipGrabado(c, E, cod, b);
+      return { cod, id: Number(ins.rows[0].id), t: new Date(ins.rows[0].t).getTime(), monto: aUnidades(monto), detalle, antes: aUnidades(leido ? leido.saldo : m.saldo), stockBajo: bajos, ...saldoInfo(u.rows[0]),
+        chip: leido ? await datosParaChip(c, x.ev, cod, leido.saldo - monto, leido) : undefined };
     });
-    res.status(201).json({ cod, ...r });
+  }
+  app.post('/api/cobros', puede('cobrar'), h(async (req, res) => responder(res, await hacerCobro(req, req.body))));
+
+  // ---------- incidencias del modo sin internet ----------
+  app.get('/api/incidencias', puede('reportes'), h(async (req, res) => {
+    const { rows } = await pool.query('SELECT * FROM incidencias WHERE evento_id = $1 ORDER BY (revisado_t IS NULL) DESC, id DESC LIMIT 500', [evId(req)]);
+    const neg = await pool.query('SELECT cod, cli, saldo FROM manillas WHERE evento_id = $1 AND saldo < 0 ORDER BY saldo', [evId(req)]);
+    res.json({
+      lista: rows.map((i) => ({ id: Number(i.id), t: new Date(i.hecho_t || i.t).getTime(), subio: new Date(i.t).getTime(), ruta: i.ruta, registrada: i.registrada, cod: i.cod, monto: aUnidades(i.monto), punto: i.punto,
+        op: i.op, equipo: i.equipo, motivo: i.motivo, revisado: i.revisado_t ? new Date(i.revisado_t).getTime() : null, reviso: i.reviso, nota: i.nota })),
+      negativas: neg.rows.map((m) => ({ cod: m.cod, cli: m.cli, saldo: aUnidades(m.saldo) })),
+    });
+  }));
+  // La app avisa de algo que no es una operación: p. ej. un cobro cancelado cuando el chip ya pudo haber cambiado.
+  app.post('/api/incidencias', h(async (req, res) => {
+    await operaChip(req);
+    const b = req.body;
+    if (b.evento != null && Number(b.evento) !== evId(req)) throw new Fallo(409, 'Este aviso es de otro evento.', { elegirEvento: true });
+    await guardarIncidencia(pool, req, 'aviso', b, false, texto(b.motivo, 'El motivo', 300), b.cod ? normCod(b.cod) : null, montoSeguro(b));
+    res.status(201).json({ ok: true });
+  }));
+  app.post('/api/incidencias/:id/revisar', puede('ajustar'), h(async (req, res) => {
+    const nota = texto(req.body.nota, 'La nota de la revisión', 200);
+    const r = await pool.query('UPDATE incidencias SET revisado_t = now(), reviso = $3, nota = $4 WHERE id = $1 AND evento_id = $2 AND revisado_t IS NULL RETURNING cod, motivo', [Number(req.params.id) || 0, evId(req), req.u.nombre, nota]);
+    if (!r.rowCount) throw new Fallo(409, 'Esa incidencia no existe o ya se revisó.');
+    await aud(req, 'Revisó una incidencia', `#${r.rows[0].cod || '—'} · ${r.rows[0].motivo.slice(0, 120)} · ${nota}`);
+    res.json({ ok: true });
+  }));
+  // Volver a intentar una operación que no se pudo registrar (p. ej. tras registrar la manilla que faltaba).
+  app.post('/api/incidencias/:id/registrar', puede('ajustar'), h(async (req, res) => {
+    const i = (await pool.query('SELECT * FROM incidencias WHERE id = $1 AND evento_id = $2 AND revisado_t IS NULL AND NOT registrada', [Number(req.params.id) || 0, evId(req)])).rows[0];
+    const hacer = i && { recargas: hacerRecarga, cobros: hacerCobro }[i.ruta];
+    if (!hacer) throw new Fallo(409, 'Esa incidencia no se puede registrar desde aquí.');
+    const u = (await pool.query('SELECT id, nombre, rol FROM usuarios WHERE id = $1', [i.usuario_id])).rows[0] || { id: '', nombre: i.op, rol: 'punto' };
+    const r = await hacer({ u, ev: req.ev, reintento: true }, i.datos);
+    await pool.query("UPDATE incidencias SET revisado_t = now(), reviso = $2, nota = 'Registrada desde el panel' WHERE id = $1", [i.id, req.u.nombre]);
+    await aud(req, 'Registró una operación pendiente', `#${r.cod} · ${r.monto} · ${i.ruta}`);
+    res.json(r);
   }));
 
   // Cierre de cuenta. Al devolver, solo el saldo propio vuelve en dinero; el crédito incluido vence.
@@ -1779,14 +2031,17 @@ function crearApp(pool, opciones = {}) {
     const cod = normCod(req.params.cod), accion = req.body.accion, E = evId(req), ev = req.ev;
     const r = await tx(async (c) => {
       const m = await manillaPara(c, E, cod);
-      if (m.est !== 'Activa') throw new Fallo(409, `La manilla #${cod} está ${m.est.toLowerCase()}.`);
+      // Una manilla cerrada que conservó saldo todavía se puede devolver.
+      const cerradaConSaldo = m.est === 'Cerrada' && accion === 'devolver' && Number(m.saldo) > 0;
+      if (m.est !== 'Activa' && !cerradaConSaldo) throw new Fallo(409, `La manilla #${cod} está ${m.est.toLowerCase()}.`);
       const s = Number(m.saldo), cs = Number(m.cortesia), propio = s - cs;
+      if (s < 0 && accion === 'devolver') throw new Fallo(409, 'La manilla tiene saldo negativo: falta subir una recarga hecha sin internet o hace falta un ajuste.');
       if (accion === 'devolver') {
         if (!ev.pol_devolver) throw new Fallo(403, 'La devolución de saldo está desactivada.');
         const turno = propio > 0 ? await turnoRequerido(c, req) : null;
         if (propio > 0) await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,punto,op,turno_id) VALUES ($1,'Devolución',$2,$3,'Caja',$4,$5)", [E, cod, -propio, req.u.nombre, turno ? turno.id : null]);
         if (cs > 0) await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,cort,punto,op,motivo) VALUES ($1,'Vencimiento',$2,$3,$3,'Caja',$4,'El crédito incluido no se devuelve en dinero')", [E, cod, -cs, req.u.nombre]);
-        await c.query("UPDATE manillas SET est='Disponible', cli='', doc='', tel='', tipo='', saldo=0, cortesia=0 WHERE evento_id = $1 AND cod = $2", [E, cod]);
+        await c.query("UPDATE manillas SET est='Disponible', cli='', doc='', tel='', tipo='', saldo=0, cortesia=0, baja_t=now() WHERE evento_id = $1 AND cod = $2", [E, cod]);
         return {
           mensaje: 'Saldo devuelto. La manilla quedó disponible.' + (cs > 0 ? ` El crédito incluido (${aUnidades(cs)}) no se devuelve.` : ''),
           devuelto: aUnidades(propio), cortesiaVencida: aUnidades(cs),
@@ -1798,7 +2053,7 @@ function crearApp(pool, opciones = {}) {
       }
       if (accion === 'cerrar') {
         if (!ev.pol_cerrar) throw new Fallo(403, 'Cerrar manillas está desactivado.');
-        await c.query("UPDATE manillas SET est='Cerrada' WHERE evento_id = $1 AND cod = $2", [E, cod]);
+        await c.query("UPDATE manillas SET est='Cerrada', baja_t=now() WHERE evento_id = $1 AND cod = $2", [E, cod]);
         return { mensaje: `Manilla #${cod} cerrada.` + (s > 0 ? ` Conserva ${aUnidades(s)} de saldo.` : '') };
       }
       throw new Fallo(400, 'Acción no válida.');
@@ -1959,13 +2214,13 @@ function crearApp(pool, opciones = {}) {
     const k = String(req.query.k || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
     const mal = new Fallo(404, 'Código o clave incorrectos. Revisa la etiqueta de tu manilla.');
     if (k.length !== 6) throw mal;
-    const cands = (await pool.query('SELECT m.evento_id, m.est, m.saldo, m.cortesia, e.secreto, e.moneda, e.nombre FROM manillas m JOIN eventos e ON e.id = m.evento_id WHERE m.cod = $1 ORDER BY (e.fin IS NULL) DESC, e.id DESC', [cod])).rows;
+    const cands = (await pool.query('SELECT m.evento_id, m.titular_t, m.est, m.saldo, m.cortesia, e.secreto, e.moneda, e.nombre FROM manillas m JOIN eventos e ON e.id = m.evento_id WHERE m.cod = $1 ORDER BY (e.fin IS NULL) DESC, e.id DESC', [cod])).rows;
     const m = cands.find((x) => crypto.timingSafeEqual(Buffer.from(k), Buffer.from(claveDe(x, cod))));
     if (!m) throw mal;
     if (m.est === 'Disponible') throw new Fallo(404, 'No encontramos una manilla activa con ese código.');
     // Últimos movimientos, sin nombre de cliente ni de operador.
     const mv = await pool.query(`SELECT t, tipo, monto, punto, detalle FROM movimientos WHERE evento_id = $1 AND cod = $2 AND tipo IN ('Recarga','Cobro','Anulación','Devolución','Crédito','Ajuste')
-      AND t >= COALESCE((SELECT MAX(t) FROM movimientos WHERE evento_id = $1 AND cod = $2 AND tipo = 'Devolución'), '-infinity') ORDER BY id DESC LIMIT 10`, [m.evento_id, cod]);
+      AND t >= COALESCE((SELECT MAX(t) FROM movimientos WHERE evento_id = $1 AND cod = $2 AND tipo = 'Devolución'), '-infinity') AND t >= COALESCE($3::timestamptz - interval '1 minute', '-infinity') ORDER BY id DESC LIMIT 10`, [m.evento_id, cod, m.titular_t]);
     res.json({
       cod, evento: m.nombre, estado: m.est, saldo: aUnidades(m.saldo), cortesia: aUnidades(m.cortesia), moneda: m.moneda,
       movs: mv.rows.filter((x) => x.tipo !== 'Devolución').map((x) => ({ t: new Date(x.t).getTime(), tipo: x.tipo, monto: aUnidades(x.monto), punto: ['Cobro', 'Anulación'].includes(x.tipo) ? x.punto : null,

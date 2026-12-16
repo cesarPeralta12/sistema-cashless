@@ -19,6 +19,7 @@ export const PANTALLAS = [
   { ruta: 'cobro', titulo: 'Cobro', roles: ['admin', 'punto'] },
   { ruta: 'cierre', titulo: 'Cierre de cuenta', roles: ['admin', 'caja', 'supervisor'] },
   { ruta: 'monitor', titulo: 'Monitor', roles: ['admin', 'supervisor', 'contador'] },
+  { ruta: 'incidencias', titulo: 'Sin internet', roles: ['admin', 'supervisor', 'contador'] },
   { ruta: 'reportes', titulo: 'Reportes', roles: ['admin', 'supervisor', 'contador'] },
   { ruta: 'config', titulo: 'Configuración', roles: ['admin'] },
 ];

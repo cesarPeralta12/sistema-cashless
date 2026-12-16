@@ -1,3 +1,5 @@
 node_modules/
 .env
 dist/
+local/datos/
+local/node_modules/

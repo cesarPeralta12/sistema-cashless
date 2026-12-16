@@ -29,7 +29,7 @@ const ipassSrv = http.createServer((req, res) => {
 const cookies = {};
 before(async () => {
   pool = crearPool(process.env.DATABASE_URL);
-  await pool.query('DROP TABLE IF EXISTS entradas, puertas, puntos_usuarios, usuarios_eventos, auditoria, productos, eventos, sesiones, turnos, movimientos, manillas, puntos, tipos, metodos, usuarios, config CASCADE');
+  await pool.query('DROP TABLE IF EXISTS incidencias, entradas, puertas, puntos_usuarios, usuarios_eventos, auditoria, productos, eventos, sesiones, turnos, movimientos, manillas, puntos, tipos, metodos, usuarios, config CASCADE');
   await prepararBase(pool);
   await new Promise((r) => ipassSrv.listen(0, r));
   const app = crearApp(pool, { ipass: { url: `http://127.0.0.1:${ipassSrv.address().port}`, secreto: SECRETO } });
@@ -533,6 +533,9 @@ test('la consulta pública de saldo muestra los últimos consumos sin datos pers
 });
 
 test('borrar todos los datos vuelve la marca a la de fábrica', async () => {
+  // Con un evento real que ya tiene movimientos no se puede; con eventos de prueba sí.
+  assert.equal((await api('POST', 'reset')).status, 409);
+  await pool.query('UPDATE eventos SET prueba = TRUE');
   await api('PUT', 'config', { marca: { nombre: 'Resort X', lema: 'Hola', color: '#0e7490', logo: 'data:image/png;base64,iVBORw0KGgo=' } });
   assert.equal((await api('POST', 'reset')).status, 200);
   const m = await (await fetch(base + 'marca')).json();
@@ -1069,6 +1072,12 @@ test('eliminar manilla: solo administrador, con saldo y movimientos; el libro si
   // Sigue en el evento «Excel manillas»: A100 está activa.
   const rec = await api('POST', 'recargas', { cod: 'A100', monto: 100, metodo: 'Efectivo' });
   assert.equal(rec.status, 201);
+  // Evento real: ni se elimina ni se borran sus datos, y no puede volver a ser de prueba.
+  assert.equal((await api('DELETE', 'manillas/A100')).status, 409);
+  assert.equal((await api('POST', 'manillas/A100/reiniciar')).status, 409);
+  const evId = (await api('GET', 'estado')).body.evento.id;
+  assert.equal((await api('PUT', 'eventos/' + evId, { prueba: true })).status, 409);
+  await pool.query('UPDATE eventos SET prueba = TRUE WHERE id = $1', [evId]);
   assert.equal((await api('DELETE', 'manillas/A100', null, 'u2')).status, 403);
   assert.equal((await api('DELETE', 'manillas/A100', null, 'u3')).status, 403);
   const r = await api('DELETE', 'manillas/A100');
@@ -1112,6 +1121,7 @@ test('borrar solo los datos de una manilla: queda disponible, conserva código y
   const XLSX = require('../xlsx');
   const archivo = (filas) => XLSX.escribir([{ nombre: 'H', filas }]).toString('base64');
   const ev = (await api('POST', 'eventos', { nombre: 'Reiniciar manilla' })).body;
+  assert.equal((await api('PUT', 'eventos/' + ev.id, { prueba: true })).body.prueba, true);
   await api('POST', 'sesion/evento', { id: ev.id });
   await api('POST', 'manillas/importar', { confirmar: true, archivo: archivo([['Código', 'Chip'], ['000001', '04AABBCCDD0011']]) });
   await api('POST', 'entradas/importar', { confirmar: true, archivo: archivo([['Código', 'Tipo', 'Titular'], ['RE-1', '', 'Ana']]) });
@@ -1127,5 +1137,252 @@ test('borrar solo los datos de una manilla: queda disponible, conserva código y
   assert.deepEqual([m.est, m.cli, m.saldo, m.chip, m.entrada], ['Disponible', '', 0, '04AABBCCDD0011', null]);
   // La entrada se puede volver a canjear con la misma manilla.
   assert.equal((await api('POST', 'manillas/000001/canjear', { entrada: 'RE-1' })).status, 200);
+  assert.equal((await api('GET', 'conciliacion')).body.ok, true);
+});
+
+// ===== Modo sin internet =====
+const CH = require('../chip');
+// Un celular simulado: guarda chips en memoria y hace lo mismo que la app (aprobar en el servidor, o en el chip y encolar).
+const chips = {};
+function celular(usuario = 'u1') {
+  const cola = [];
+  let clave, ev;
+  const leer = (uid) => (chips[uid] ? CH.leerBloque(chips[uid], clave, uid) : null);
+  const t0 = () => Math.floor(Date.now() / 1000);
+  const grabar = (uid, d) => { chips[uid] = CH.armarBloque({ evento: ev, t: t0(), ...d, cont: (d.cont + 1) & 0xFFFF }, clave, uid); return (d.cont + 1) & 0xFFFF; };
+  return {
+    cola, leer,
+    async iniciar() { const e = (await api('GET', 'estado', null, usuario)).body; clave = Buffer.from(e.chipClave, 'hex'); ev = e.evento.id; return e; },
+    async enLinea(ruta, uid, b) {
+      const r = await api('POST', ruta, { uid, bloque: chips[uid], ...b }, usuario);
+      if (r.body.chip?.cod) { const cont = grabar(uid, r.body.chip); await api('POST', 'chip/grabado', { uid, cont, mov: r.body.chip.mov }, usuario); }
+      return r;
+    },
+    sinRed(ruta, uid, monto, b = {}) {
+      const d = leer(uid), s = ruta === 'cobros' ? -monto : monto;
+      const cont = grabar(uid, { ...d, saldo: d.saldo + Math.round(s * 100), gastado: d.gastado + (s < 0 ? monto * 100 : 0), sinRed: d.sinRed + (s < 0 ? monto * 100 : 0) });
+      cola.push([ruta, { cod: d.cod, uid, cont, monto, offline: true, t: t0(), evento: ev, idem: 'cel-' + Math.random(), ...b }]);
+    },
+    async subir() { const R = []; while (cola.length) { const [ruta, b] = cola.shift(); R.push(await api('POST', ruta, b, usuario)); } return R; },
+  };
+}
+async function eventoChip(nombre, n = 3) {
+  const XLSX = require('../xlsx');
+  const ev = (await api('POST', 'eventos', { nombre })).body;
+  await api('POST', 'sesion/evento', { id: ev.id });
+  await api('POST', 'metodos', { nombre: 'Efectivo' });
+  await api('POST', 'puntos', { nombre: 'Barra' });
+  await api('POST', 'turno/abrir', { inicial: 0 });
+  const uids = Array.from({ length: n }, (_, i) => '04' + String(ev.id).padStart(6, '0') + String(i + 1).padStart(6, '0'));
+  await api('POST', 'manillas/importar', { confirmar: true, archivo: XLSX.escribir([{ nombre: 'H', filas: [['Código', 'Chip'], ...uids.map((u, i) => [String(i + 1).padStart(6, '0'), u])] }]).toString('base64') });
+  return { ev, uids };
+}
+const estadoM = async (cod) => (await api('GET', 'manillas/' + cod)).body;
+
+test('chip: con internet aprueba el servidor, y lo hecho en la web llega al chip', async () => {
+  const { uids: [u] } = await eventoChip('Chip en línea');
+  const A = celular(); await A.iniciar();
+  await api('POST', 'manillas/1/activar', { cli: 'Ana' });
+  assert.equal((await A.enLinea('recargas', u, { monto: 50, metodo: 'Efectivo' })).body.saldo, 50);
+  assert.equal(A.leer(u).saldo, 5000);
+  // La web recarga 30 y cobra 5: al leer el chip se suman.
+  await api('POST', 'recargas', { cod: '1', monto: 30, metodo: 'Efectivo' });
+  await api('POST', 'cobros', { cod: '1', punto: 'Barra', monto: 5 });
+  const r = await A.enLinea('cobros', u, { punto: 'Barra', monto: 10 });
+  assert.deepEqual([r.status, r.body.antes, A.leer(u).saldo, r.body.saldo], [201, 75, 6500, 65]);
+  // Leer dos veces no suma dos veces.
+  await A.enLinea('chip/leer', u, {}); await A.enLinea('chip/leer', u, {});
+  assert.equal(A.leer(u).saldo, 6500);
+  // El servidor rechaza y el chip no cambia.
+  const antes = chips[u];
+  assert.equal((await A.enLinea('cobros', u, { punto: 'Barra', monto: 500 })).status, 409);
+  assert.equal(chips[u], antes);
+  assert.equal((await api('GET', 'conciliacion')).body.ok, true);
+});
+
+test('chip: un cobro sin internet que sube antes que su recarga no se pierde', async () => {
+  const { uids: [u] } = await eventoChip('Orden de subida');
+  const caja = celular(), barra = celular(); await caja.iniciar(); await barra.iniciar();
+  await api('POST', 'manillas/1/activar', {}); await caja.enLinea('chip/leer', u, {});
+  caja.sinRed('recargas', u, 40, { metodo: 'Efectivo' });
+  barra.sinRed('cobros', u, 25, { punto: 'Barra' });
+  const [c] = await barra.subir();
+  assert.deepEqual([c.status, c.body.saldo, c.body.incidencia], [201, -25, undefined]);
+  assert.equal((await api('GET', 'incidencias')).body.negativas[0].saldo, -25);
+  // Con saldo negativo no se devuelve ni se libera.
+  assert.equal((await api('POST', 'cierre/1', { accion: 'devolver' })).status, 409);
+  // Con internet manda el chip, que sí conoce la recarga.
+  assert.equal((await barra.enLinea('cobros', u, { punto: 'Barra', monto: 5 })).status, 201);
+  assert.equal(barra.leer(u).saldo, 1000);
+  await caja.subir();
+  assert.equal((await estadoM('1')).saldo, 10);
+  assert.equal((await api('GET', 'incidencias')).body.negativas.length, 0);
+  assert.equal((await api('GET', 'conciliacion')).body.ok, true);
+});
+
+test('chip: una venta sin internet fuera de regla se registra y queda como incidencia', async () => {
+  const { uids: [u] } = await eventoChip('Reglas');
+  await api('POST', 'tipos', { nombre: 'Menor' });
+  await api('PUT', 'tipos/Menor/reglas', { tope: 20, restringido: true });
+  await api('POST', 'productos', { punto: 'Barra', nombre: 'Cerveza', precio: 15, restringido: true, stock: 1 });
+  const A = celular(), e = await A.iniciar(), p = e.productos[0];
+  await api('POST', 'manillas/1/activar', { tipo: 'Menor' });
+  await A.enLinea('recargas', u, { monto: 100, metodo: 'Efectivo' });
+  // El chip lleva las reglas para que la app las aplique sola.
+  assert.deepEqual([A.leer(u).restringido, A.leer(u).tope], [true, 2000]);
+  const items = [{ id: p.id, cant: 2, precio: 15, nombre: 'Cerveza' }];
+  assert.equal((await A.enLinea('cobros', u, { punto: 'Barra', items })).status, 409);
+  A.sinRed('cobros', u, 30, { punto: 'Barra', items });
+  const [r] = await A.subir();
+  assert.equal(r.status, 201);
+  for (const x of [/no permitido/i, /tope diario/, /stock/]) assert.match(r.body.incidencia, x);
+  assert.equal((await estadoM('1')).saldo, 70);
+  const L = (await api('GET', 'incidencias')).body.lista;
+  assert.deepEqual([L.length, L[0].registrada, L[0].monto], [1, true, 30]);
+  assert.equal((await api('GET', 'estado')).body.incidencias, 1);
+  assert.equal((await api('POST', `incidencias/${L[0].id}/revisar`, {})).status, 400);
+  assert.equal((await api('POST', `incidencias/${L[0].id}/revisar`, { nota: 'Hablado con la barra' })).status, 200);
+  assert.equal((await api('GET', 'estado')).body.incidencias, 0);
+  assert.equal((await api('GET', 'incidencias', null, 'u4')).status, 403);
+});
+
+test('chip: lo que no se puede registrar queda guardado y se puede registrar después', async () => {
+  const { uids: [u] } = await eventoChip('No registrada');
+  const A = celular(); await A.iniciar();
+  await api('POST', 'manillas/1/activar', {}); await A.enLinea('recargas', u, { monto: 50, metodo: 'Efectivo' });
+  // Se devolvió el saldo en caja antes de que subiera el cobro: la manilla ya puede ser de otra persona.
+  A.sinRed('cobros', u, 20, { punto: 'Barra' });
+  await api('POST', 'cierre/1', { accion: 'devolver' });
+  const [r] = await A.subir();
+  assert.equal(r.status, 202);
+  assert.equal((await estadoM('1')).saldo, 0);
+  const i = (await api('GET', 'incidencias')).body.lista[0];
+  assert.deepEqual([i.registrada, i.monto, i.cod], [false, 20, '000001']);
+  assert.equal((await api('POST', `incidencias/${i.id}/registrar`)).status, 409);
+  // Una operación que sube con el mismo identificador no se repite.
+  A.sinRed('cobros', u, 1, { punto: 'Barra', cod: '999999', idem: 'rep-1' }); await A.subir();
+  A.sinRed('cobros', u, 1, { punto: 'Barra', cod: '999999', idem: 'rep-1' }); await A.subir();
+  assert.equal((await api('GET', 'incidencias')).body.lista.length, 2);
+  await api('POST', 'manillas/registrar', { desde: 999999, cantidad: 1 }); await api('POST', 'manillas/999999/activar', {});
+  await pool.query("UPDATE manillas SET titular_t = now() - interval '1 hour' WHERE cod = '999999'");
+  const j = (await api('GET', 'incidencias')).body.lista.find((x) => x.cod === '999999');
+  assert.equal((await api('POST', `incidencias/${j.id}/registrar`)).status, 200);
+  assert.equal((await api('GET', 'conciliacion')).body.ok, true);
+});
+
+test('chip: copia vieja, chip vacío, datos alterados, bloqueo y chip de otro evento', async () => {
+  const { uids: [u, v] } = await eventoChip('Copias');
+  const A = celular(); await A.iniciar();
+  for (const n of [1, 2]) await api('POST', `manillas/${n}/activar`, {});
+  await A.enLinea('recargas', u, { monto: 50, metodo: 'Efectivo' });
+  const copia = chips[u];
+  await A.enLinea('cobros', u, { punto: 'Barra', monto: 45 });
+  const bueno = chips[u];
+  // Restaurar la copia con 50: otro celular la rechaza porque el contador va en el servidor.
+  chips[u] = copia;
+  const r = await api('POST', 'cobros', { uid: u, bloque: copia, punto: 'Barra', monto: 10 });
+  assert.deepEqual([r.status, r.body.chip], [409, 'copia']);
+  assert.ok((await api('GET', 'estado')).body.conts['000001'] > 0);
+  // Copiada a otro chip o alterada: firma inválida.
+  assert.equal((await api('POST', 'cobros', { uid: v, bloque: bueno, punto: 'Barra', monto: 1 })).body.chip, 'invalido');
+  assert.equal((await api('POST', 'cobros', { uid: u, bloque: bueno.slice(0, 30) + (bueno[30] === '0' ? '1' : '0') + bueno.slice(31), punto: 'Barra', monto: 1 })).body.chip, 'invalido');
+  // Chip borrado: no se cobra hasta que alguien con permiso lo vuelva a grabar.
+  assert.equal((await api('POST', 'cobros', { uid: u, punto: 'Barra', monto: 1 })).body.chip, 'vacio');
+  assert.equal((await api('POST', 'chip/leer', { uid: u, forzar: true }, 'u4')).status, 403);
+  chips[u] = undefined; await A.enLinea('chip/leer', u, { forzar: true });
+  assert.equal(A.leer(u).saldo, 500);
+  assert.ok(!CH.masViejo(A.leer(u).cont, CH.leerBloque(bueno, CH.claveChip((await pool.query('SELECT secreto FROM eventos ORDER BY id DESC LIMIT 1')).rows[0].secreto), u).cont));
+  // Bloqueada: el chip se actualiza y ya no sirve; desbloqueada vuelve con su saldo.
+  await api('POST', 'manillas/1/bloquear', {});
+  await A.enLinea('chip/leer', u, {}); assert.equal(A.leer(u).est, 'Bloqueada');
+  await api('POST', 'manillas/1/desbloquear', {});
+  await A.enLinea('chip/leer', u, {}); assert.deepEqual([A.leer(u).est, A.leer(u).saldo], ['Activa', 500]);
+  // El mismo chip en otro evento: se graba de cero.
+  const XLSX = require('../xlsx');
+  const ev2 = (await api('POST', 'eventos', { nombre: 'Otro evento' })).body;
+  await api('POST', 'sesion/evento', { id: ev2.id });
+  await api('POST', 'manillas/importar', { confirmar: true, archivo: XLSX.escribir([{ nombre: 'H', filas: [['Código', 'Chip'], ['000009', u]] }]).toString('base64') });
+  const B = celular(); await B.iniciar();
+  assert.equal((await B.enLinea('chip/leer', u, {})).status, 200);
+  assert.deepEqual([B.leer(u).cod, B.leer(u).saldo, B.leer(u).est], ['000009', 0, 'Disponible']);
+});
+
+test('chip: respuesta perdida, mismo identificador y cobro solo con la manilla', async () => {
+  const { ev, uids: [u] } = await eventoChip('Respuesta perdida');
+  const A = celular(); await A.iniciar();
+  await api('POST', 'manillas/1/activar', {}); await A.enLinea('recargas', u, { monto: 50, metodo: 'Efectivo' });
+  // El servidor registró el cobro pero la app no se enteró: lo hace en el chip y lo sube con el mismo identificador.
+  await api('POST', 'cobros', { uid: u, bloque: chips[u], punto: 'Barra', monto: 10, idem: 'perdida-1' });
+  A.sinRed('cobros', u, 10, { punto: 'Barra', idem: 'perdida-1' });
+  const [r] = await A.subir();
+  assert.deepEqual([r.status, r.body.repetido, r.body.saldo], [201, true, 40]);
+  await A.enLinea('chip/leer', u, {});
+  assert.equal(A.leer(u).saldo, 4000);
+  // El mismo identificador con otro monto no se acepta.
+  assert.equal((await api('POST', 'cobros', { cod: '1', punto: 'Barra', monto: 11, idem: 'perdida-1' })).status, 409);
+  // Cobro solo con la manilla.
+  await api('PUT', 'eventos/' + ev.id, { soloManilla: true, sinRed: { cobro: 30, total: 100, horas: 6 } });
+  assert.equal((await api('POST', 'cobros', { cod: '1', punto: 'Barra', monto: 1 })).status, 409);
+  assert.equal((await A.enLinea('cobros', u, { punto: 'Barra', monto: 1 })).status, 201);
+  const e = (await api('GET', 'estado')).body;
+  assert.deepEqual([e.soloManilla, e.sinRed], [true, { cobro: 30, total: 100, horas: 6 }]);
+  assert.equal((await api('GET', 'estado', null, 'u5')).body.chipClave, undefined);
+  // Manilla cerrada con saldo: se puede devolver.
+  await api('POST', 'cierre/1', { accion: 'cerrar' });
+  assert.equal((await api('POST', 'cierre/1', { accion: 'devolver' })).body.devuelto, 39);
+});
+
+test('anular no abona a la persona siguiente, y los intentos de ingreso simultáneos no saltan el bloqueo', async () => {
+  await eventoChip('Titulares');
+  await api('POST', 'manillas/1/activar', { cli: 'Ana' });
+  await api('POST', 'recargas', { cod: '1', monto: 10, metodo: 'Efectivo' });
+  const c = await api('POST', 'cobros', { cod: '1', punto: 'Barra', monto: 10 });
+  await api('POST', 'cierre/1', { accion: 'cerrar' }); await api('POST', 'manillas/1/liberar');
+  await api('POST', 'manillas/1/activar', { cli: 'Beto' });
+  assert.equal((await api('POST', `movimientos/${c.body.id}/anular`, { motivo: 'Error' })).status, 409);
+  const R = await Promise.all(Array.from({ length: 12 }, () => fetch(base + 'login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ usuario: 'u4', clave: '0000' }) })));
+  assert.ok(R.filter((r) => r.status === 401).length < 5);
+  assert.equal((await fetch(base + 'login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ usuario: 'u4', clave: '4444' }) })).status, 429);
+});
+
+test('canje: consultar la entrada antes de entregarla', async () => {
+  const XLSX = require('../xlsx');
+  const { uids: [u] } = await eventoChip('Consulta');
+  await api('POST', 'entradas/importar', { confirmar: true, archivo: XLSX.escribir([{ nombre: 'H', filas: [['Código', 'Tipo', 'Titular'], ['CH-1', '', 'Ana']] }]).toString('base64') });
+  let q = await api('GET', 'entradas/consultar?codigo=ch-1');
+  assert.deepEqual([q.status, q.body.codigo, q.body.titular, q.body.canjeada], [200, 'CH-1', 'Ana', null]);
+  assert.equal((await api('GET', 'entradas/consultar?codigo=NADA')).status, 409);
+  await api('POST', 'manillas/1/canjear', { entrada: 'CH-1' });
+  q = await api('GET', 'entradas/consultar?codigo=CH-1');
+  assert.equal(q.body.canjeada, '000001');
+  const A = celular(); await A.iniciar(); await A.enLinea('chip/leer', u, { forzar: true });
+  assert.equal(A.leer(u).est, 'Activa');
+});
+
+test('chip: 400 operaciones al azar con 4 celulares y la web; al final chip y servidor coinciden', async () => {
+  const { uids } = await eventoChip('Azar', 5);
+  const cel = [celular(), celular(), celular(), celular()];
+  for (const c of cel) await c.iniciar();
+  for (let i = 1; i <= 5; i++) { await api('POST', `manillas/${i}/activar`, {}); await cel[0].enLinea('recargas', uids[i - 1], { monto: 100, metodo: 'Efectivo' }); }
+  let semilla = 7;
+  const az = (n) => { semilla = (semilla * 1103515245 + 12345) % 2147483648; return semilla % n; };
+  for (let i = 0; i < 400; i++) {
+    const k = az(5), u = uids[k], c = cel[az(4)], monto = 1 + az(15), d = c.leer(u);
+    switch (az(7)) {
+      case 0: await c.enLinea('cobros', u, { punto: 'Barra', monto }); break;
+      case 1: await c.enLinea('recargas', u, { monto, metodo: 'Efectivo' }); break;
+      case 2: case 3: if (d.saldo >= monto * 100) c.sinRed('cobros', u, monto, { punto: 'Barra' }); break;
+      case 4: c.sinRed('recargas', u, monto, { metodo: 'Efectivo' }); break;
+      case 5: await api('POST', 'recargas', { cod: String(k + 1), monto, metodo: 'Efectivo' }); break;
+      default: await c.subir();
+    }
+  }
+  for (const c of cel) for (const r of await c.subir()) assert.equal(r.status, 201);
+  for (let i = 0; i < 5; i++) {
+    await cel[0].enLinea('chip/leer', uids[i], {});
+    assert.equal(cel[0].leer(uids[i]).saldo, Math.round((await estadoM(String(i + 1))).saldo * 100), 'manilla ' + (i + 1));
+  }
+  const inc = (await api('GET', 'incidencias')).body;
+  assert.deepEqual([inc.lista.length, inc.negativas.length], [0, 0]);
   assert.equal((await api('GET', 'conciliacion')).body.ok, true);
 });

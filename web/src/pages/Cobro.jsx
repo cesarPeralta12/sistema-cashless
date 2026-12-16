@@ -41,6 +41,8 @@ export default function Cobro() {
   };
   useEffect(() => pararQR, []);
 
+  if (D.evento?.soloManilla) return <><Head titulo="Cobro" /><div className="panel"><Vacio titulo="Cobro solo con la manilla" texto="En este evento se cobra acercando la manilla a la app del celular. Se cambia en Configuración → Tipos y límites." icono={Nfc} /></div></>;
+
   const reiniciar = () => { pararQR(); setPaso(0); setMonto(''); setItems({}); setCod(''); setRes(null); };
   const tecla = (k) => setMonto((m) => (k === 'C' ? '' : k === '⌫' ? m.slice(0, -1) : m.length < 6 && !(m === '' && k === '0') ? m + k : m));
   const quitar = (id) => setItems((it) => { const n = { ...it }; if (n[id] > 1) n[id]--; else delete n[id]; return n; });

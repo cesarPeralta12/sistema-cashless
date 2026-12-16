@@ -1,0 +1,9 @@
+{
+  "name": "cashless-servidor-local",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Servidor cashless en una laptop del evento, con su propio Wi-Fi",
+  "scripts": { "start": "node iniciar.mjs" },
+  "dependencies": { "embedded-postgres": "19.0.0-beta.20" }
+}

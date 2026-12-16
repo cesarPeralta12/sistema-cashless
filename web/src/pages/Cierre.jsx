@@ -39,7 +39,7 @@ export default function Cierre() {
         </Panel>
         {k && (
           <Panel titulo={`Manilla #${k}`}>
-            {!man || man.est !== 'Activa'
+            {!man || (man.est !== 'Activa' && !(man.est === 'Cerrada' && man.saldo > 0))
               ? <div className="msg err" style={{ marginTop: 10 }}>{man ? `La manilla #${k} está ${man.est.toLowerCase()}.` : 'Esa manilla no está registrada.'}</div>
               : <>
                 <table style={{ margin: '10px 0 16px' }}><tbody>
@@ -51,9 +51,10 @@ export default function Cierre() {
                 </tbody></table>
                 <div className="stack" style={{ gap: 8 }}>
                   {D.pol.devolver && propio > 0 && <button className="btn primary lg" onClick={() => hacer('devolver')}>Devolver {money(propio)} y liberar</button>}
-                  {D.pol.devolver && propio <= 0 && <button className="btn primary" onClick={() => hacer('devolver')}>Liberar manilla (sin saldo)</button>}
-                  {D.pol.mantener && <button className="btn" onClick={() => hacer('mantener')}>Mantener saldo para otra visita</button>}
-                  {D.pol.cerrar && <button className="btn danger" onClick={() => hacer('cerrar')}>Cerrar manilla</button>}
+                  {man.saldo < 0 && <div className="msg err">Saldo negativo: falta subir una recarga hecha sin internet. Conecta los celulares de las cajas antes de cerrar esta cuenta.</div>}
+                  {D.pol.devolver && propio <= 0 && man.saldo >= 0 && <button className="btn primary" onClick={() => hacer('devolver')}>Liberar manilla (sin saldo)</button>}
+                  {man.est === 'Activa' && D.pol.mantener && <button className="btn" onClick={() => hacer('mantener')}>Mantener saldo para otra visita</button>}
+                  {man.est === 'Activa' && D.pol.cerrar && <button className="btn danger" onClick={() => hacer('cerrar')}>Cerrar manilla</button>}
                   {!D.pol.devolver && !D.pol.mantener && !D.pol.cerrar && <span className="muted">No hay opciones habilitadas en Configuración.</span>}
                 </div>
               </>}

@@ -134,6 +134,8 @@ CREATE OR REPLACE FUNCTION movimientos_inmutable() RETURNS trigger AS $f$
 BEGIN
   -- Única excepción: el administrador elimina una manilla (marcado solo dentro de esa transacción).
   IF TG_OP = 'DELETE' AND current_setting('cashless.eliminar_manilla', true) = 'si' THEN RETURN OLD; END IF;
+  -- Marcar que el chip ya refleja un movimiento no cambia dinero: es lo único que se puede actualizar.
+  IF TG_OP = 'UPDATE' AND to_jsonb(NEW) - 'chip' = to_jsonb(OLD) - 'chip' THEN RETURN NEW; END IF;
   RAISE EXCEPTION 'El libro de movimientos no se puede modificar ni borrar';
 END $f$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS movimientos_inmutable ON movimientos;
@@ -240,8 +242,6 @@ ALTER TABLE manillas ADD COLUMN IF NOT EXISTS doc TEXT NOT NULL DEFAULT '';
 ALTER TABLE manillas ADD COLUMN IF NOT EXISTS tel TEXT NOT NULL DEFAULT '';
 -- Parte del saldo que es crédito incluido (cortesía): se gasta primero y no se devuelve en dinero.
 ALTER TABLE manillas ADD COLUMN IF NOT EXISTS cortesia BIGINT NOT NULL DEFAULT 0;
-ALTER TABLE manillas DROP CONSTRAINT IF EXISTS manillas_cortesia_check;
-ALTER TABLE manillas ADD CONSTRAINT manillas_cortesia_check CHECK (cortesia >= 0 AND cortesia <= saldo);
 -- Cuánto de cada movimiento fue crédito incluido (para anular, devolver y conciliar con exactitud).
 ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS cort BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE movimientos DROP CONSTRAINT IF EXISTS movimientos_tipo_check;
@@ -291,6 +291,50 @@ ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS tel TEXT NOT NULL DEFAULT '';
 ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS equipo TEXT NOT NULL DEFAULT '';
 -- Manillas cargadas desde Excel: archivo o caja de la que vienen.
 ALTER TABLE manillas ADD COLUMN IF NOT EXISTS lote TEXT NOT NULL DEFAULT '';
+-- Chip: movimientos que el chip ya conoce (hechos con la manilla en la mano) y última baja (borrada, bloqueada o cerrada en el panel).
+ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS chip BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE manillas ADD COLUMN IF NOT EXISTS baja_t TIMESTAMPTZ;
+-- Última entrega a una persona (activación, canje o reasignación): separa lo que hizo cada titular.
+ALTER TABLE manillas ADD COLUMN IF NOT EXISTS titular_t TIMESTAMPTZ;
+-- Contador más alto visto en el chip (detecta copias viejas), hora de la última grabación y último movimiento que el chip ya refleja.
+ALTER TABLE manillas ADD COLUMN IF NOT EXISTS chip_cont INT NOT NULL DEFAULT 0;
+ALTER TABLE manillas ADD COLUMN IF NOT EXISTS chip_t TIMESTAMPTZ;
+ALTER TABLE manillas ADD COLUMN IF NOT EXISTS chip_mov BIGINT NOT NULL DEFAULT 0;
+-- El saldo del servidor puede quedar en negativo un momento: un cobro sin internet que sube antes que la recarga que lo pagó.
+ALTER TABLE manillas DROP CONSTRAINT IF EXISTS manillas_saldo_check;
+ALTER TABLE manillas DROP CONSTRAINT IF EXISTS manillas_cortesia_check;
+ALTER TABLE manillas ADD CONSTRAINT manillas_cortesia_check CHECK (cortesia >= 0 AND cortesia <= GREATEST(saldo, 0));
+-- Límites del modo sin internet (0 = sin límite), cobro solo con la manilla en la mano y evento de prueba (permite borrar movimientos).
+ALTER TABLE eventos ADD COLUMN IF NOT EXISTS off_cobro BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE eventos ADD COLUMN IF NOT EXISTS off_total BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE eventos ADD COLUMN IF NOT EXISTS off_horas INT NOT NULL DEFAULT 0;
+ALTER TABLE eventos ADD COLUMN IF NOT EXISTS solo_manilla BOOLEAN NOT NULL DEFAULT FALSE;
+-- Los eventos que ya existían quedan como de prueba; los nuevos nacen reales.
+ALTER TABLE eventos ADD COLUMN IF NOT EXISTS prueba BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE eventos ALTER COLUMN prueba SET DEFAULT FALSE;
+-- Operaciones hechas sin internet que necesitan revisión: registradas fuera de regla, o que no se pudieron registrar.
+CREATE TABLE IF NOT EXISTS incidencias (
+  id         BIGSERIAL PRIMARY KEY,
+  evento_id  BIGINT NOT NULL REFERENCES eventos(id) ON DELETE CASCADE,
+  t          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  hecho_t    TIMESTAMPTZ,
+  idem       TEXT,
+  ruta       TEXT NOT NULL,
+  registrada BOOLEAN NOT NULL,
+  cod        TEXT,
+  monto      BIGINT NOT NULL DEFAULT 0,
+  punto      TEXT NOT NULL DEFAULT '',
+  usuario_id TEXT,
+  op         TEXT NOT NULL DEFAULT '',
+  equipo     TEXT NOT NULL DEFAULT '',
+  motivo     TEXT NOT NULL,
+  datos      JSONB,
+  revisado_t TIMESTAMPTZ,
+  reviso     TEXT,
+  nota       TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS incidencias_idem ON incidencias (evento_id, idem, registrada) WHERE idem IS NOT NULL;
+CREATE INDEX IF NOT EXISTS incidencias_pend ON incidencias (evento_id) WHERE revisado_t IS NULL;
 -- Puertas de ingreso del evento y, por tipo de cliente, por qué puertas entra y cuántos ingresos tiene (0 = sin límite).
 CREATE TABLE IF NOT EXISTS puertas (
   evento_id BIGINT NOT NULL REFERENCES eventos(id) ON DELETE CASCADE,

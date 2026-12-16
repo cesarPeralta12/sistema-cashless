@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
-import { Activity, BarChart3, CalendarDays, CreditCard, Download, LayoutDashboard, LogOut, Settings, ShoppingCart, Undo2, Wallet } from 'lucide-react';
+import { Activity, BarChart3, CalendarDays, CloudOff, CreditCard, Download, LayoutDashboard, LogOut, Settings, ShoppingCart, Undo2, Wallet } from 'lucide-react';
 import { useApp } from './store.jsx';
 import { Logo } from './ui.jsx';
 import { SelectorEvento } from './Evento.jsx';
 import { iniciales, pantallasDe, ROL } from './util.js';
 
-export const ICONOS = { inicio: LayoutDashboard, manillas: CreditCard, recargas: Wallet, cobro: ShoppingCart, cierre: Undo2, reportes: BarChart3, config: Settings, eventos: CalendarDays, monitor: Activity };
+export const ICONOS = { inicio: LayoutDashboard, manillas: CreditCard, recargas: Wallet, cobro: ShoppingCart, cierre: Undo2, reportes: BarChart3, config: Settings, eventos: CalendarDays, monitor: Activity, incidencias: CloudOff };
 
 // Solo se ofrece instalar en celulares y tablets.
 const ES_MOVIL = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || (matchMedia('(pointer:coarse)').matches && !matchMedia('(pointer:fine)').matches);
@@ -23,7 +23,7 @@ export default function Layout() {
 
   const links = vistas.map((v) => {
     const I = ICONOS[v.ruta];
-    return <NavLink key={v.ruta} to={'/' + v.ruta}><I />{v.titulo}</NavLink>;
+    return <NavLink key={v.ruta} to={'/' + v.ruta}><I />{v.titulo}{v.ruta === 'incidencias' && D.incidencias > 0 && <span className="pill bad" style={{ marginLeft: 6 }}>{D.incidencias}</span>}</NavLink>;
   });
 
   return (
