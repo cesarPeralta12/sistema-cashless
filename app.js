@@ -2074,7 +2074,18 @@ function crearApp(pool, opciones = {}) {
       const cerradaConSaldo = m.est === 'Cerrada' && accion === 'devolver' && Number(m.saldo) > 0;
       if (m.est !== 'Activa' && !cerradaConSaldo) throw new Fallo(409, `La manilla #${cod} está ${m.est.toLowerCase()}.`);
       const s = Number(m.saldo), cs = Number(m.cortesia), propio = s - cs;
-      if (s < 0 && accion === 'devolver') throw new Fallo(409, 'La manilla tiene saldo negativo: falta subir una recarga hecha sin internet o hace falta un ajuste.');
+      if (s < 0 && (accion === 'devolver' || accion === 'devolver-sin-liberar')) throw new Fallo(409, 'La manilla tiene saldo negativo: falta subir una recarga hecha sin internet o hace falta un ajuste.');
+      if (accion === 'devolver-sin-liberar') {
+        if (!ev.pol_devolver) throw new Fallo(403, 'La devolución de saldo está desactivada.');
+        if (propio <= 0) throw new Fallo(409, 'No hay saldo propio para devolver.');
+        const turno = await turnoRequerido(c, req);
+        await c.query("INSERT INTO movimientos (evento_id,tipo,cod,monto,punto,op,turno_id) VALUES ($1,'Devolución',$2,$3,'Caja',$4,$5)", [E, cod, -propio, req.u.nombre, turno ? turno.id : null]);
+        await c.query("UPDATE manillas SET saldo = cortesia WHERE evento_id = $1 AND cod = $2", [E, cod]);
+        return {
+          mensaje: `Se devolvieron ${aUnidades(propio)}. La manilla sigue activa.` + (cs > 0 ? ` Conserva ${aUnidades(cs)} de crédito incluido.` : ' Queda en 0.'),
+          devuelto: aUnidades(propio),
+        };
+      }
       if (accion === 'devolver') {
         if (!ev.pol_devolver) throw new Fallo(403, 'La devolución de saldo está desactivada.');
         const turno = propio > 0 ? await turnoRequerido(c, req) : null;
