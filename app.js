@@ -19,6 +19,7 @@ const PERMISOS = {
   cobrar:       ['admin', 'punto'],
   cerrar:       ['admin', 'caja', 'supervisor'],
   reportes:     ['admin', 'supervisor', 'contador'],
+  mis_ventas:   ['admin', 'supervisor', 'punto'],
   configurar:   ['admin'],
   anular:       ['admin', 'supervisor'],
   ajustar:      ['admin', 'supervisor'],
@@ -367,6 +368,34 @@ function crearApp(pool, opciones = {}) {
     const sumas = {};
     for (const x of sum) sumas[x.tipo] = { n: Number(x.n), total: aUnidades(x.total) };
     res.json({ total: sum.reduce((a, x) => a + Number(x.n), 0), sumas, movs: L.map(fmtMov) });
+  }));
+
+  // Registro de ventas en vivo para el Punto de consumo: solo sus cobros, filtrados a los puntos que tiene asignados.
+  app.get('/api/mis-ventas', puede('mis_ventas'), h(async (req, res) => {
+    const E = evId(req);
+    const p = [E], cond = ['m.evento_id = $1', "m.tipo = 'Cobro'"];
+    if (req.u.rol === 'punto') {
+      const mios = (await pool.query('SELECT punto FROM puntos_usuarios WHERE evento_id = $1 AND usuario_id = $2', [E, req.u.id])).rows.map((x) => x.punto);
+      if (!mios.length) { res.json({ movs: [], n: 0, totalVendido: 0, puntos: [] }); return; }
+      p.push(mios); cond.push(`m.punto = ANY($${p.length})`);
+    } else if (req.query.punto) {
+      p.push(String(req.query.punto)); cond.push(`m.punto = $${p.length}`);
+    }
+    const where = 'WHERE ' + cond.join(' AND ');
+    const sinAnular = `${where} AND NOT EXISTS (SELECT 1 FROM movimientos a WHERE a.anula = m.id)`;
+    const [L, tot, pts] = await Promise.all([
+      pool.query(`SELECT m.id, m.t, m.tipo, m.cod, m.monto, m.cort, m.punto, m.op, m.met, m.anula, m.motivo, m.turno_id, m.detalle,
+          EXISTS (SELECT 1 FROM movimientos a WHERE a.anula = m.id) AS anulado
+        FROM movimientos m ${where} ORDER BY m.id DESC LIMIT 200`, p),
+      pool.query(`SELECT COALESCE(-SUM(monto),0) AS vendido, COUNT(*) AS n FROM movimientos m ${sinAnular}`, p),
+      pool.query(`SELECT m.punto, COALESCE(-SUM(monto),0) AS vendido, COUNT(*) AS n FROM movimientos m ${sinAnular} GROUP BY m.punto ORDER BY 2 DESC`, p),
+    ]);
+    res.json({
+      ahora: Date.now(),
+      movs: L.rows.map((m) => ({ ...fmtMov(m), anulado: m.anulado })),
+      n: Number(tot.rows[0].n), totalVendido: aUnidades(tot.rows[0].vendido),
+      puntos: pts.rows.map((x) => ({ punto: x.punto, vendido: aUnidades(x.vendido), n: Number(x.n) })),
+    });
   }));
 
   // ---------- monitor en vivo ----------

@@ -16,9 +16,10 @@ import Config from './pages/Config.jsx';
 import Eventos from './pages/Eventos.jsx';
 import Monitor from './pages/Monitor.jsx';
 import Incidencias from './pages/Incidencias.jsx';
+import MisVentas from './pages/MisVentas.jsx';
 import { pantallasDe } from './util.js';
 
-const PAGINAS = { inicio: Inicio, manillas: Manillas, recargas: Recargas, cobro: Cobro, cierre: Cierre, reportes: Reportes, config: Config, eventos: Eventos, monitor: Monitor, incidencias: Incidencias };
+const PAGINAS = { inicio: Inicio, manillas: Manillas, recargas: Recargas, cobro: Cobro, cierre: Cierre, reportes: Reportes, config: Config, eventos: Eventos, monitor: Monitor, incidencias: Incidencias, ventas: MisVentas };
 
 function Rutas() {
   const { yo, D } = useApp();
