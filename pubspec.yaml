@@ -1,7 +1,7 @@
 name: cashless
 description: "App cashless: recargas, cobros y canje de entradas con manillas NFC"
 publish_to: 'none'
-version: 0.5.0+5
+version: 0.7.1+9
 
 environment:
   sdk: ^3.8.0
@@ -12,8 +12,6 @@ dependencies:
   http: ^1.6.0
   shared_preferences: ^2.3.2
   mobile_scanner: ^7.4.2
-  nfc_manager: ^4.2.1
-  nfc_manager_ndef: ^1.1.0
   audioplayers: ^6.1.0
   wakelock_plus: ^1.2.8
   flutter_svg: ^2.0.10+1

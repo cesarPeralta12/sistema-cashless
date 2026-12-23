@@ -35,6 +35,25 @@ class Raiz extends StatelessWidget {
       if (m.serie != null && m.espera == null) Capa(child: SerieChips(m: m, s: m.serie!)),
       if (m.espera != null) Capa(onFuera: m.cancelarEspera, child: EsperaManilla(m: m, e: m.espera!)),
       if (m.resultado != null) Capa(child: VerResultado(m: m, r: m.resultado!)),
+      if (m.confirmar != null && m.resultado == null)
+        Capa(
+          onFuera: () => m.set(() => m.confirmar = null),
+          child: Tarjeta(children: [
+            const Icon(Icons.confirmation_number_outlined, color: Brand.highlight, size: 44),
+            const SizedBox(height: 12),
+            Text(m.confirmar!.titulo, style: Type.title, textAlign: TextAlign.center),
+            const SizedBox(height: 10),
+            for (final (i, x) in m.confirmar!.lineas.indexed)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(x, style: i == 0 ? Type.title.copyWith(fontSize: 18) : Type.body, textAlign: TextAlign.center),
+              ),
+            const SizedBox(height: 20),
+            PrimaryButton(label: m.confirmar!.boton, icon: Icons.contactless_rounded, onPressed: m.confirmar!.onSi),
+            const SizedBox(height: 8),
+            TextButton(onPressed: () => m.set(() => m.confirmar = null), child: const Text('No, cancelar')),
+          ]),
+        ),
       if (m.aviso != null)
         Capa(
           onFuera: () => m.set(() => m.aviso = null),
@@ -372,7 +391,7 @@ class PantallaInicio extends StatelessWidget {
                       [
                         if (m.sinRed) 'Sin internet',
                         if (m.pendientes > 0) '${m.pendientes} por subir',
-                        if (m.conflictos.isNotEmpty) '${m.conflictos.length} rechazadas: toca para ver',
+                        if (m.conflictos.isNotEmpty) '${m.conflictos.length} sin registrar: toca para ver',
                       ].join(' · '),
                       style: Type.body.copyWith(fontSize: 13.5),
                     ),
@@ -433,9 +452,9 @@ class PantallaInicio extends StatelessWidget {
       builder: (ctx) => Padding(
         padding: const EdgeInsets.all(22),
         child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          const Text('Operaciones rechazadas al subir', style: Type.title),
+          const Text('Operaciones que no se registraron', style: Type.title),
           const SizedBox(height: 6),
-          const Text('Se hicieron sin internet y ya están grabadas en las manillas, pero el servidor no las aceptó. Revísalas en el panel web.',
+          const Text('Se hicieron sin internet. El servidor las guardó para que un supervisor las revise en el panel web, en «Sin internet».',
               style: Type.muted),
           const SizedBox(height: 12),
           ConstrainedBox(
@@ -445,7 +464,7 @@ class PantallaInicio extends StatelessWidget {
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 6),
                   child: Text(
-                    '${c['ruta'] == 'cobros' ? 'Cobro' : 'Recarga'} · #${(c['body'] as Map)['cod']} · '
+                    '${c['ruta'] == 'cobros' ? 'Cobro' : c['ruta'] == 'recargas' ? 'Recarga' : 'Aviso'} · #${(c['body'] as Map)['cod']} · '
                     '${DateFormat('dd/MM HH:mm').format(DateTime.fromMillisecondsSinceEpoch((c['t'] as num).toInt()))}\n${c['error']}',
                     style: Type.body.copyWith(fontSize: 14),
                   ),
@@ -477,6 +496,7 @@ class PantallaCobro extends StatefulWidget {
 
 class _PantallaCobroState extends State<PantallaCobro> {
   String? punto;
+  bool elegido = false; // el operador ya fijó su punto en este turno
   Map<int, int> carrito = {};
   String libre = '';
 
@@ -486,24 +506,65 @@ class _PantallaCobroState extends State<PantallaCobro> {
     final e = m.estado;
     if (e == null) return const SizedBox.shrink();
     final puntos = m.misPuntos('venta');
-    if (punto == null || !puntos.contains(punto)) punto = puntos.isEmpty ? null : puntos.first;
+    // El operador queda fijo en un punto. Si solo tiene uno, se elige solo.
+    if (punto != null && !puntos.contains(punto)) { punto = null; elegido = false; }
+    if (puntos.length == 1) { punto = puntos.first; elegido = true; }
     final lista = e.productos.where((p) => p.punto == punto).toList();
     final total = lista.isNotEmpty
         ? carrito.entries.fold<double>(0, (s, x) => s + (lista.where((p) => p.id == x.key).firstOrNull?.precio ?? 0) * x.value)
         : double.tryParse(libre.replaceAll(',', '.')) ?? 0;
     return Pagina(children: [
-      const Text('Cobro', style: Type.hero),
+      Row(children: [
+        const Expanded(child: Text('Cobro', style: Type.hero)),
+        PressScale(
+          onTap: m.abrirFicha,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: 0.38),
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: Brand.stroke),
+            ),
+            child: const Row(mainAxisSize: MainAxisSize.min, children: [
+              Icon(Icons.contactless_rounded, size: 18, color: Brand.text),
+              SizedBox(width: 7),
+              Text('Analizar chip', style: TextStyle(color: Brand.text, fontWeight: FontWeight.w600, fontSize: 14)),
+            ]),
+          ),
+        ),
+      ]),
+      if (m.manilla != null) FichaManilla(m: m, f: m.manilla!, onActivar: () {}, soloLectura: true),
       if (puntos.isEmpty)
         const Text('No tienes puntos de venta abiertos. En el panel: Configuración → Puntos → Ajustes (tipo Venta, abierto y con tus operadores).',
             style: Type.muted)
+      else if (!elegido) ...[
+        const SectionLabel('¿En qué punto estás?'),
+        Opciones<String>(ops: puntos, sel: punto, onSel: (p) => setState(() {
+              punto = p;
+              elegido = true;
+              carrito = {};
+            })),
+        const Text('Quedarás fijo en ese punto. Para cambiar, usa «Cambiar de punto».', style: Type.muted),
+      ]
       else ...[
-        if (puntos.length > 1)
-          Opciones<String>(ops: puntos, sel: punto, onSel: (p) => setState(() {
-                punto = p;
-                carrito = {};
-              }))
-        else
-          Pill('Punto: $punto', icon: Icons.storefront_rounded, color: Brand.pink),
+        Row(children: [
+          Expanded(child: Pill('Estás en: $punto', icon: Icons.storefront_rounded, color: Brand.pink)),
+          if (puntos.length > 1) ...[
+            const SizedBox(width: 8),
+            PressScale(
+              onTap: () => setState(() { elegido = false; carrito = {}; }),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.38),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: Brand.stroke),
+                ),
+                child: const Text('Cambiar', style: TextStyle(color: Brand.text, fontWeight: FontWeight.w600, fontSize: 13)),
+              ),
+            ),
+          ],
+        ]),
         if (lista.isEmpty)
           Campo(label: 'Monto (${e.moneda})', valor: libre, teclado: const TextInputType.numberWithOptions(decimal: true), onChanged: (v) => setState(() => libre = v))
         else
@@ -561,6 +622,49 @@ class _PantallaCobroState extends State<PantallaCobro> {
   }
 }
 
+// ---------- abrir turno de caja desde el celular ----------
+class AbrirTurno extends StatefulWidget {
+  const AbrirTurno({super.key, required this.m});
+  final AppModel m;
+  @override
+  State<AbrirTurno> createState() => _AbrirTurnoState();
+}
+
+class _AbrirTurnoState extends State<AbrirTurno> {
+  String inicial = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final m = widget.m;
+    final e = m.estado!;
+    final v = double.tryParse(inicial.replaceAll(',', '.')) ?? 0;
+    return Tarjeta(borde: Brand.amber, children: [
+      const Text('Abre tu turno de caja', style: Type.title),
+      const SizedBox(height: 6),
+      const Text(
+        'Pon el efectivo con el que inicias la caja. Queda registrado y también aparece en el panel web. '
+        'Si ya abriste tu turno en la web, toca Actualizar arriba.',
+        style: Type.muted,
+      ),
+      const SizedBox(height: 14),
+      Campo(
+        label: 'Efectivo inicial (${e.moneda})',
+        valor: inicial,
+        icono: Icons.account_balance_wallet_rounded,
+        teclado: const TextInputType.numberWithOptions(decimal: true),
+        onChanged: (x) => setState(() => inicial = x),
+      ),
+      const SizedBox(height: 14),
+      PrimaryButton(
+        label: v > 0 ? 'Abrir turno con ${dinero(e.moneda, v)}' : 'Abrir turno',
+        icon: Icons.lock_open_rounded,
+        loading: m.ocupado,
+        onPressed: v > 0 && !m.ocupado ? () => m.abrirTurno(v) : null,
+      ),
+    ]);
+  }
+}
+
 // ---------- recarga ----------
 class PantallaRecarga extends StatefulWidget {
   const PantallaRecarga({super.key, required this.m});
@@ -585,8 +689,8 @@ class _PantallaRecargaState extends State<PantallaRecarga> {
     return Pagina(children: [
       const Text('Recarga', style: Type.hero),
       if (m.yo?.rol == 'caja' && !e.turnoAbierto)
-        const Pill('Abre tu turno de caja en el panel web antes de recargar', icon: Icons.warning_amber_rounded, color: Brand.amber),
-      if (e.metodos.isEmpty)
+        AbrirTurno(m: m)
+      else if (e.metodos.isEmpty)
         const Text('No hay métodos de recarga. Créalos en el panel.', style: Type.muted)
       else ...[
         Campo(
@@ -595,7 +699,11 @@ class _PantallaRecargaState extends State<PantallaRecarga> {
             icono: Icons.payments_rounded,
             teclado: const TextInputType.numberWithOptions(decimal: true),
             onChanged: (x) => setState(() => monto = x)),
-        Opciones<int>(ops: const [50, 100, 200, 500], sel: int.tryParse(monto), texto: (n) => '${e.moneda} $n', onSel: (n) => setState(() => monto = '$n')),
+        Opciones<int>(ops: const [50, 100, 200, 500], sel: int.tryParse(monto), texto: (n) => '${e.moneda} $n', onSel: (n) => setState(() {
+          final actual = double.tryParse(monto.replaceAll(',', '.')) ?? 0;
+          final total = actual + n;
+          monto = total == total.roundToDouble() ? '${total.toInt()}' : '$total';
+        })),
         const SectionLabel('Método'),
         Opciones<String>(ops: e.metodos, sel: metodo, onSel: (x) => setState(() => metodo = x)),
         if (puntos.length > 1) ...[
@@ -633,11 +741,20 @@ class _PantallaManillasState extends State<PantallaManillas> {
   Widget build(BuildContext context) {
     final m = widget.m;
     final f = m.manilla;
+    final admin = m.yo?.rol == 'admin';
     return Pagina(children: [
       const Text('Ingreso', style: Type.hero),
-      PrimaryButton(label: 'Leer manilla', icon: Icons.contactless_rounded, onPressed: m.abrirFicha),
+      SoftCard(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          const SectionLabel('Manilla'),
+          const SizedBox(height: 4),
+          const Text('Acerca la manilla para ver su saldo, activarla o bloquearla.', style: Type.muted),
+          const SizedBox(height: 14),
+          PrimaryButton(label: 'Leer manilla', icon: Icons.contactless_rounded, onPressed: m.abrirFicha),
+        ]),
+      ),
       if (f != null) FichaManilla(m: m, f: f, onActivar: () => _activar(context, f)),
-      if (m.estado?.evento?.ipass == true)
+      if (m.yo?.rol != 'punto' && m.yo?.rol != 'contador')
         _seccion('Canjear entrada', 'QR de la entrada → acerca la manilla.', [
           PrimaryButton(
             label: 'Escanear entrada',
@@ -647,63 +764,78 @@ class _PantallaManillasState extends State<PantallaManillas> {
               if (t != null) m.canjear(t);
             },
           ),
-          Row(children: [
-            Expanded(child: Campo(label: 'Código de la entrada', valor: entrada, onChanged: (v) => setState(() => entrada = v.trim()))),
-            const SizedBox(width: 8),
-            TextButton(
-              onPressed: entrada.isEmpty
-                  ? null
-                  : () {
-                      m.canjear(entrada);
-                      setState(() => entrada = '');
-                    },
-              child: const Text('Canjear'),
-            ),
-          ]),
+          GhostButton(label: 'Escribir código', icon: Icons.keyboard_rounded, onPressed: () => _hoja(context, 'Canjear entrada', 'Escribe el código de la entrada.', (setS) => [
+                Campo(label: 'Código de la entrada', valor: entrada, onChanged: (v) => setS(() => entrada = v.trim())),
+                PrimaryButton(label: 'Canjear', icon: Icons.check_rounded, onPressed: entrada.isEmpty ? null : () { m.canjear(entrada); entrada = ''; Navigator.pop(context); }),
+              ])),
         ]),
-      _seccion('Registrar chips', 'Acerca los chips uno tras otro: #1, #2, #3…', [
-        Campo(label: 'Desde #', valor: desde, teclado: TextInputType.number, onChanged: (v) => setState(() => desde = v.replaceAll(RegExp(r'\D'), ''))),
-        PrimaryButton(
-          label: 'Empezar',
-          icon: Icons.nfc_rounded,
-          loading: m.ocupado,
-          onPressed: (int.tryParse(desde) ?? 0) >= 1 ? () => m.empezarSerie(int.parse(desde)) : null,
-        ),
-      ]),
-      _seccion('Manilla perdida', 'Bloquéala y pasa su saldo a una nueva.', [
-        Campo(label: 'Código', valor: perdida, teclado: TextInputType.number, onChanged: (v) => setState(() => perdida = v.replaceAll(RegExp(r'[^A-Za-z0-9]'), ''))),
-        Row(children: [
-          Expanded(child: GhostButton(label: 'Bloquear', icon: Icons.block_rounded, onPressed: perdida.isEmpty || m.ocupado ? null : () => m.bloquear(perdida, 'Perdida'))),
-          const SizedBox(width: 10),
-          Expanded(
-            child: GhostButton(
-              label: 'Reponer',
-              icon: Icons.swap_horiz_rounded,
-              color: Brand.pink,
-              onPressed: perdida.isEmpty
-                  ? null
-                  : () {
-                      m.reponer(perdida);
-                      setState(() => perdida = '');
-                    },
-            ),
-          ),
-        ]),
-      ]),
-      _seccion('Vincular chip', 'Código de la manilla → acerca su chip.', [
-        Campo(label: 'Código', valor: cod, teclado: TextInputType.number, onChanged: (v) => setState(() => cod = v.replaceAll(RegExp(r'[^A-Za-z0-9]'), ''))),
-        GhostButton(
-          label: 'Vincular chip',
-          icon: Icons.link_rounded,
-          onPressed: cod.isEmpty
-              ? null
-              : () {
-                  m.vincular(cod);
-                  setState(() => cod = '');
-                },
-        ),
-      ]),
+      const Padding(padding: EdgeInsets.only(left: 4, top: 6), child: SectionLabel('Más opciones')),
+      GridView.count(
+        crossAxisCount: 2,
+        shrinkWrap: true,
+        physics: const NeverScrollableScrollPhysics(),
+        mainAxisSpacing: 12,
+        crossAxisSpacing: 12,
+        childAspectRatio: 1.45,
+        children: [
+          _tile(Icons.nfc_rounded, 'Registrar chips', 'En serie: #1, #2…', () => _hoja(context, 'Registrar chips', 'Acerca los chips uno tras otro: #1, #2, #3…', (setS) => [
+                Campo(label: 'Desde #', valor: desde, teclado: TextInputType.number, onChanged: (v) => setS(() => desde = v.replaceAll(RegExp(r'\D'), ''))),
+                PrimaryButton(label: 'Empezar', icon: Icons.nfc_rounded, onPressed: (int.tryParse(desde) ?? 0) >= 1 ? () { Navigator.pop(context); m.empezarSerie(int.parse(desde)); } : null),
+              ])),
+          _tile(Icons.link_rounded, 'Vincular chip', 'Un código, un chip', () => _hoja(context, 'Vincular chip', 'Código de la manilla → acerca su chip.', (setS) => [
+                Campo(label: 'Código', valor: cod, teclado: TextInputType.number, onChanged: (v) => setS(() => cod = v.replaceAll(RegExp(r'[^A-Za-z0-9]'), ''))),
+                PrimaryButton(label: 'Vincular chip', icon: Icons.link_rounded, onPressed: cod.isEmpty ? null : () { Navigator.pop(context); m.vincular(cod); cod = ''; }),
+              ])),
+          _tile(Icons.swap_horiz_rounded, 'Manilla perdida', 'Bloquear o reponer', () => _hoja(context, 'Manilla perdida', 'Bloquéala y pasa su saldo a una nueva.', (setS) => [
+                Campo(label: 'Código', valor: perdida, teclado: TextInputType.number, onChanged: (v) => setS(() => perdida = v.replaceAll(RegExp(r'[^A-Za-z0-9]'), ''))),
+                Row(children: [
+                  Expanded(child: GhostButton(label: 'Bloquear', icon: Icons.block_rounded, onPressed: perdida.isEmpty ? null : () { Navigator.pop(context); m.bloquear(perdida, 'Perdida'); })),
+                  const SizedBox(width: 10),
+                  Expanded(child: PrimaryButton(label: 'Reponer', icon: Icons.swap_horiz_rounded, onPressed: perdida.isEmpty ? null : () { Navigator.pop(context); m.reponer(perdida); perdida = ''; })),
+                ]),
+              ])),
+          if (admin) _tile(Icons.delete_outline_rounded, 'Borrar chip', 'Deja el chip vacío', m.borrarDatosChip, peligro: true),
+        ],
+      ),
     ]);
+  }
+
+  Widget _tile(IconData icono, String titulo, String sub, VoidCallback onTap, {bool peligro = false}) => Material(
+        color: Brand.surface2,
+        borderRadius: BorderRadius.circular(20),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(20),
+          onTap: widget.m.ocupado ? null : onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+              Icon(icono, color: peligro ? Colors.redAccent : Brand.pink, size: 28),
+              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(titulo, style: Type.title.copyWith(fontSize: 16), maxLines: 1, overflow: TextOverflow.ellipsis),
+                const SizedBox(height: 2),
+                Text(sub, style: Type.muted.copyWith(fontSize: 12), maxLines: 1, overflow: TextOverflow.ellipsis),
+              ]),
+            ]),
+          ),
+        ),
+      );
+
+  void _hoja(BuildContext context, String titulo, String ayuda, List<Widget> Function(StateSetter setS) hijos) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => Padding(
+          padding: EdgeInsets.fromLTRB(22, 22, 22, 22 + MediaQuery.of(ctx).viewInsets.bottom),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Text(titulo, style: Type.title),
+            const SizedBox(height: 4),
+            Text(ayuda, style: Type.muted),
+            for (final h in hijos((fn) { setS(fn); setState(() {}); })) Padding(padding: const EdgeInsets.only(top: 14), child: h),
+          ]),
+        ),
+      ),
+    );
   }
 
   Widget _seccion(String titulo, String ayuda, List<Widget> hijos) => SoftCard(
@@ -758,10 +890,11 @@ class _PantallaManillasState extends State<PantallaManillas> {
 
 /// Ficha de la manilla leída: saldo, datos, movimientos y acciones según su estado.
 class FichaManilla extends StatelessWidget {
-  const FichaManilla({super.key, required this.m, required this.f, required this.onActivar});
+  const FichaManilla({super.key, required this.m, required this.f, required this.onActivar, this.soloLectura = false});
   final AppModel m;
   final Manilla f;
   final VoidCallback onActivar;
+  final bool soloLectura; // análisis rápido (p. ej. en un punto de consumo): sin acciones, solo cerrar
 
   @override
   Widget build(BuildContext context) {
@@ -819,7 +952,9 @@ class FichaManilla extends StatelessWidget {
             ),
         ],
         const SizedBox(height: 14),
-        switch (f.est) {
+        if (soloLectura)
+          GhostButton(label: 'Cerrar', icon: Icons.close_rounded, onPressed: m.cerrarFicha)
+        else switch (f.est) {
           'Disponible' => PrimaryButton(label: 'Activar', icon: Icons.check_rounded, onPressed: onActivar),
           'Activa' => GhostButton(label: 'Bloquear', icon: Icons.block_rounded, onPressed: m.ocupado ? null : () => m.bloquear(f.cod)),
           'Bloqueada' => PrimaryButton(label: 'Desbloquear', icon: Icons.lock_open_rounded, onPressed: m.ocupado ? null : () => m.desbloquear(f.cod)),

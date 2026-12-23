@@ -5,141 +5,134 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
-import 'package:nfc_manager/ndef_record.dart';
-import 'package:nfc_manager/nfc_manager.dart';
-import 'package:nfc_manager/nfc_manager_android.dart';
 
-/// Número de serie del chip en hexadecimal (así lo conoce el servidor).
-String? uidDe(NfcTag tag) {
-  final id = NfcTagAndroid.from(tag)?.id;
-  if (id == null || id.isEmpty) return null;
-  return id.map((b) => b.toRadixString(16).padLeft(2, '0')).join().toUpperCase();
+/// Registro NDEF: [tnf] 1 = conocido (enlace «U»), 2 = MIME.
+class RegNdef {
+  RegNdef(this.tnf, this.tipo, this.datos);
+  final int tnf;
+  final String tipo;
+  final Uint8List datos;
 }
 
-/// Registro NDEF de enlace (tipo "U"), con el prefijo abreviado de https:// o http://.
-NdefRecord registroEnlace(String url) {
-  var pre = 0x00;
-  var resto = url;
-  if (url.startsWith('https://')) {
-    pre = 0x04;
-    resto = url.substring(8);
-  } else if (url.startsWith('http://')) {
-    pre = 0x03;
-    resto = url.substring(7);
-  }
-  return NdefRecord(
-    typeNameFormat: TypeNameFormat.wellKnown,
-    type: Uint8List.fromList([0x55]),
-    identifier: Uint8List(0),
-    payload: Uint8List.fromList([pre, ...utf8.encode(resto)]),
-  );
+/// Registro de enlace (tipo "U"), con el prefijo abreviado de https:// o http://.
+RegNdef registroEnlace(String url) {
+  final (pre, resto) = url.startsWith('https://') ? (4, url.substring(8)) : url.startsWith('http://') ? (3, url.substring(7)) : (0, url);
+  return RegNdef(1, 'U', Uint8List.fromList([pre, ...utf8.encode(resto)]));
 }
 
 /// Mensaje NDEF en bytes (registros cortos: MB en el primero, ME en el último, SR en todos).
-Uint8List bytesMensaje(List<NdefRecord> rs) {
+Uint8List bytesMensaje(List<RegNdef> rs) {
   final out = <int>[];
-  for (var i = 0; i < rs.length; i++) {
-    final r = rs[i];
-    var h = 0x10 | (r.typeNameFormat == TypeNameFormat.media ? 0x02 : 0x01);
-    if (i == 0) h |= 0x80;
-    if (i == rs.length - 1) h |= 0x40;
-    out.addAll([h, r.type.length, r.payload.length, ...r.type, ...r.payload]);
+  for (final (i, r) in rs.indexed) {
+    out.addAll([
+      0x10 | r.tnf | (i == 0 ? 0x80 : 0) | (i == rs.length - 1 ? 0x40 : 0),
+      r.tipo.length, r.datos.length, ...latin1.encode(r.tipo), ...r.datos,
+    ]);
   }
   return Uint8List.fromList(out);
 }
 
-/// Graba el enlace de consulta de saldo (el mismo del QR impreso) y, si se indica, el bloque de datos.
-/// Devuelve null si salió bien, o el motivo.
-Future<String?> grabarEnlace(NfcTag tag, String url, {Uint8List? datos}) =>
-    grabarRegistros(tag, [registroEnlace(url), if (datos != null) registroDatos(datos)]);
-
-/// Escribe el mensaje NDEF completo. No bloquea el chip.
-Future<String?> grabarRegistros(NfcTag tag, List<NdefRecord> rs) async {
-  final msg = NdefMessage(records: rs);
-  final bytes = bytesMensaje(rs);
+/// Registros de un mensaje NDEF. Los vacíos y lo que no se entiende se ignoran.
+List<RegNdef> registrosDe(Uint8List? b) {
+  final rs = <RegNdef>[];
+  if (b == null) return rs;
   try {
-    final ndef = NdefAndroid.from(tag);
-    if (ndef != null) {
-      if (!ndef.isWritable) return 'el chip está bloqueado contra escritura';
-      if (ndef.maxSize < bytes.length) return 'el chip no tiene espacio';
-      await ndef.writeNdefMessage(msg);
-      return null;
+    var i = 0;
+    while (i < b.length) {
+      final h = b[i++], nTipo = b[i++];
+      var n = b[i++];
+      if (h & 0x10 == 0) {
+        n = n << 24 | b[i] << 16 | b[i + 1] << 8 | b[i + 2];
+        i += 3;
+      }
+      final nId = h & 0x08 == 0 ? 0 : b[i++];
+      final tipo = latin1.decode(b.sublist(i, i += nTipo));
+      i += nId;
+      final datos = b.sublist(i, i += n);
+      if (h & 7 != 0 && n <= 255) rs.add(RegNdef(h & 7, tipo, datos));
+      if (h & 0x40 != 0) break;
     }
-    final f = NdefFormatableAndroid.from(tag);
-    if (f != null) {
-      await f.format(msg);
-      return null;
-    }
-    return await _grabarUltralight(tag, bytes);
-  } catch (_) {
-    return 'se retiró el chip antes de terminar';
+  } on RangeError {
+    return rs;
   }
-}
-
-/// Chips NTAG/Ultralight en blanco (sin formato): se escribe a mano la cabecera NDEF y el mensaje.
-Future<String?> _grabarUltralight(NfcTag tag, Uint8List ndef) async {
-  final ul = MifareUltralightAndroid.from(tag);
-  if (ul == null) return 'el chip no admite enlaces';
-  // Tamaño según el modelo (GET_VERSION): NTAG213 144 B, NTAG215 496 B, NTAG216 872 B.
-  Uint8List? ver;
-  try {
-    ver = await ul.transceive(Uint8List.fromList([0x60]));
-  } catch (_) {}
-  final cc2 = switch (ver != null && ver.length > 6 ? ver[6] : -1) { 0x11 => 0x3E, 0x13 => 0x6D, _ => 0x12 };
-  final tlv = [0x03, ndef.length, ...ndef, 0xFE];
-  if (ndef.length > 254 || tlv.length > cc2 * 8) return 'el chip no tiene espacio';
-  final cc = await ul.readPages(pageOffset: 3);
-  if (cc[0] == 0) await ul.writePage(pageOffset: 3, data: Uint8List.fromList([0xE1, 0x10, cc2, 0x00]));
-  final datos = [...tlv, ...List.filled((4 - tlv.length % 4) % 4, 0)];
-  for (var i = 0; i < datos.length; i += 4) {
-    await ul.writePage(pageOffset: 4 + i ~/ 4, data: Uint8List.fromList(datos.sublist(i, i + 4)));
-  }
-  return null;
+  return rs;
 }
 
 // ---------- bloque de datos (modo sin internet) ----------
 /// Tipo MIME del registro con los datos de la manilla. Los celulares de los clientes lo ignoran.
 const tipoDatos = 'application/x-cl';
 
-NdefRecord registroDatos(Uint8List datos) => NdefRecord(
-      typeNameFormat: TypeNameFormat.media,
-      type: Uint8List.fromList(ascii.encode(tipoDatos)),
-      identifier: Uint8List(0),
-      payload: datos,
-    );
-
-bool _esDatos(NdefRecord r) => r.typeNameFormat == TypeNameFormat.media && ascii.decode(r.type, allowInvalid: true) == tipoDatos;
+RegNdef registroDatos(Uint8List datos) => RegNdef(2, tipoDatos, datos);
+bool _esDatos(RegNdef r) => r.tnf == 2 && r.tipo == tipoDatos;
 
 /// Estados que caben en el chip.
 const estadosChip = ['Disponible', 'Activa', 'Bloqueada', 'Cerrada'];
 
-/// Lo que guarda el chip (32 bytes): versión, evento, código, saldo en centavos, estado, contador de operaciones,
-/// hora de la última operación y una firma HMAC-SHA256 (8 bytes) con la clave del evento y el número de serie del chip.
-/// La firma impide inventar saldo con otra app y copiar el bloque a otro chip.
+/// ¿El contador «a» es más viejo que «b»? (16 bits, da la vuelta)
+bool masViejo(int a, int b) => a < b && b - a < 30000;
+
+/// Lo que guarda el chip (51 bytes, el mismo formato que el servidor: sistema-cashless/chip.js): versión, evento, código,
+/// saldo en centavos, estado, contador de operaciones, hora, último movimiento del servidor ya incluido en el saldo («mov»),
+/// reglas del tipo de cliente (restringido y tope diario), lo gastado hoy, lo gastado sin internet desde la última vez con
+/// red, y una firma HMAC-SHA256 (8 bytes) con la clave del evento y el número de serie del chip.
+/// La firma impide inventar saldo con otra app y copiar el bloque a otro chip. Las versiones 1 y 2 se leen, pero necesitan
+/// pasar una vez con internet para ponerse al día.
 class DatosChip {
-  DatosChip({required this.evento, required this.cod, required this.saldo, required this.est, required this.contador, int? t})
-      : t = t ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
-  final int evento, saldo, contador, t;
+  DatosChip({required this.evento, required this.cod, required this.saldo, required this.est, required this.contador, this.mov = 0,
+      this.restringido = false, this.tope = 0, this.gastado = 0, this.dia = 0, this.sinRed = 0, this.version = 3, int? t})
+      : t = t ?? ahora();
+  final int evento, saldo, contador, t, mov, tope, gastado, dia, sinRed, version;
+  final bool restringido;
   final String cod, est;
 
-  static const _ver = 1, largo = 32;
+  /// Diferencia entre la hora del servidor y la de este celular, en segundos: los chips se fechan con la del servidor.
+  static int desfase = 0;
+  static int ahora() => DateTime.now().millisecondsSinceEpoch ~/ 1000 + desfase;
 
-  /// Siguiente versión: suma 1 al contador y pone la hora actual.
-  DatosChip con({int? saldo, String? est}) =>
-      DatosChip(evento: evento, cod: cod, saldo: saldo ?? this.saldo, est: est ?? this.est, contador: (contador + 1) & 0xFFFF);
+  static const _cuerpos = {1: 24, 2: 28, 3: 43};
+  static const largo = 51, maxCodigo = 8;
+
+  /// Lo que el servidor indica grabar (montos en centavos).
+  factory DatosChip.delServidor(Map<String, dynamic> c, int evento) => DatosChip(
+        evento: evento,
+        cod: '${c['cod']}',
+        saldo: (c['saldo'] as num).toInt(),
+        est: '${c['est']}',
+        contador: ((c['cont'] as num).toInt() + 1) & 0xFFFF,
+        mov: (c['mov'] as num).toInt(),
+        restringido: c['restringido'] == true,
+        tope: (c['tope'] as num).toInt(),
+        gastado: (c['gastado'] as num).toInt(),
+        dia: (c['dia'] as num).toInt(),
+      );
+
+  /// Siguiente versión tras una operación sin internet. [gasto] en centavos (0 en una recarga); [hoy] es el día del evento.
+  DatosChip tras({required int saldo, int gasto = 0, int hoy = 0}) => DatosChip(
+        evento: evento, cod: cod, saldo: saldo, est: est, contador: (contador + 1) & 0xFFFF, mov: mov, restringido: restringido, tope: tope,
+        gastado: gasto == 0 ? gastado : (dia == hoy ? gastado : 0) + gasto, dia: gasto == 0 ? dia : hoy, sinRed: sinRed + gasto);
+
+  /// ¿Guardan lo mismo? (sin contar la hora ni el contador)
+  bool igual(DatosChip o) => version == o.version && evento == o.evento && cod == o.cod && saldo == o.saldo && est == o.est && mov == o.mov &&
+      restringido == o.restringido && tope == o.tope && gastado == o.gastado && dia == o.dia && sinRed == o.sinRed;
 
   Uint8List _cuerpo() {
-    final b = ByteData(24);
-    b.setUint8(0, _ver);
+    final b = ByteData(43);
+    b.setUint8(0, 3);
     b.setUint32(1, evento);
-    final c = ascii.encode(cod.padRight(8).substring(0, 8));
-    for (var i = 0; i < 8; i++) {
+    final c = ascii.encode(cod.padRight(maxCodigo).substring(0, maxCodigo));
+    for (var i = 0; i < maxCodigo; i++) {
       b.setUint8(5 + i, c[i]);
     }
     b.setInt32(13, saldo);
     b.setUint8(17, estadosChip.indexOf(est).clamp(0, 3));
     b.setUint16(18, contador);
     b.setUint32(20, t);
+    b.setUint32(24, mov);
+    b.setUint8(28, restringido ? 1 : 0);
+    b.setUint32(29, tope);
+    b.setUint32(33, gastado);
+    b.setUint16(37, dia);
+    b.setUint32(39, sinRed);
     return b.buffer.asUint8List();
   }
 
@@ -151,40 +144,84 @@ class DatosChip {
     return Uint8List.fromList([...c, ..._firma(c, clave, uid)]);
   }
 
+  /// Evento que dice llevar el bloque, sin comprobar la firma (para avisar que la manilla es de otro evento).
+  static int? eventoDe(Uint8List p) =>
+      p.isNotEmpty && _cuerpos[p[0]] != null && p.length == _cuerpos[p[0]]! + 8 ? ByteData.sublistView(p).getUint32(1) : null;
+
   /// null si el bloque no es de este formato o la firma no coincide (manipulado o copiado de otro chip).
   static DatosChip? de(Uint8List p, List<int> clave, String uid) {
-    if (p.length != largo || p[0] != _ver) return null;
-    final c = Uint8List.fromList(p.sublist(0, 24));
+    final n = p.isEmpty ? null : _cuerpos[p[0]];
+    if (n == null || p.length != n + 8) return null;
+    final c = Uint8List.fromList(p.sublist(0, n));
     final f = _firma(c, clave, uid);
     for (var i = 0; i < 8; i++) {
-      if (f[i] != p[24 + i]) return null;
+      if (f[i] != p[n + i]) return null;
     }
-    final b = ByteData.sublistView(c);
+    final b = ByteData.sublistView(c), v3 = p[0] == 3;
     return DatosChip(
+      version: p[0],
       evento: b.getUint32(1),
       cod: ascii.decode(c.sublist(5, 13), allowInvalid: true).trim(),
       saldo: b.getInt32(13),
       est: estadosChip[b.getUint8(17).clamp(0, 3)],
       contador: b.getUint16(18),
       t: b.getUint32(20),
+      mov: v3 ? b.getUint32(24) : 0,
+      restringido: v3 && b.getUint8(28) & 1 == 1,
+      tope: v3 ? b.getUint32(29) : 0,
+      gastado: v3 ? b.getUint32(33) : 0,
+      dia: v3 ? b.getUint16(37) : 0,
+      sinRed: v3 ? b.getUint32(39) : 0,
     );
   }
 }
 
-/// Bloque de datos crudo que trae el chip al leerlo, si lo tiene.
-Uint8List? bloqueDe(NfcTag tag) {
-  for (final r in NdefAndroid.from(tag)?.cachedNdefMessage?.records ?? const <NdefRecord>[]) {
-    if (_esDatos(r)) return r.payload;
-  }
-  return null;
+String enHex(List<int> b) => b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
+bool mismosBytes(List<int>? a, List<int>? b) => a != null && b != null && enHex(a) == enHex(b);
+
+/// Un chip delante del celular. Separado del NFC para poder probar la app con chips simulados.
+abstract class Chip {
+  String get uid;
+
+  /// Bloque de datos que traía al acercarlo, o null si está vacío.
+  Uint8List? get bloque;
+  bool get tieneEnlace;
+
+  /// Graba los datos (y el enlace de saldo, si se indica) y vuelve a leer para comprobarlo. Devuelve el motivo si falló.
+  Future<String?> grabar(Uint8List datos, {String? url});
+  Future<String?> borrar();
 }
 
-/// Reescribe el bloque de datos y conserva el enlace que ya tenga el chip (o graba [url] si no tiene).
-Future<String?> grabarDatos(NfcTag tag, Uint8List datos, {String? url}) {
-  final otros = (NdefAndroid.from(tag)?.cachedNdefMessage?.records ?? const <NdefRecord>[]).where((r) => !_esDatos(r)).toList();
-  if (otros.isEmpty && url != null) otros.add(registroEnlace(url));
-  return grabarRegistros(tag, [...otros, registroDatos(datos)]);
+class ChipNfc implements Chip {
+  ChipNfc(this.uid, this.espacio, Uint8List? ndef, this._escribir) : _regs = registrosDe(ndef);
+  @override
+  final String uid;
+
+  /// Bytes que admite el chip.
+  final int espacio;
+  final List<RegNdef> _regs;
+  final Future<String?> Function(String uid, Uint8List ndef) _escribir;
+
+  @override
+  Uint8List? get bloque => _regs.where(_esDatos).firstOrNull?.datos;
+  List<RegNdef> get _otros => _regs.where((r) => !_esDatos(r)).toList();
+  @override
+  bool get tieneEnlace => _otros.isNotEmpty;
+
+  @override
+  Future<String?> grabar(Uint8List datos, {String? url}) {
+    var m = bytesMensaje([...(url != null ? [registroEnlace(url)] : _otros), registroDatos(datos)]);
+    // Si el chip es chico, el saldo importa más que el enlace de consulta.
+    if (m.length + 2 > espacio) m = bytesMensaje([registroDatos(datos)]);
+    return _escribir(uid, m);
+  }
+
+  @override
+  Future<String?> borrar() => _escribir(uid, bytesMensaje([RegNdef(0, '', Uint8List(0))]));
 }
+
+/// ¿Vale la pena volver a acercar la manilla, o el chip nunca va a poder grabarse?
+bool tieneArreglo(String error) => error.contains('se movió') || error.contains('se retiró');
 
 /// Código de manilla desde el texto de un QR: el enlace de consulta (…/saldo.html?c=000123&k=…) o solo el número.
 String? codDeQr(String texto) {

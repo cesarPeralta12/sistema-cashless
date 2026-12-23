@@ -2,11 +2,11 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:nfc_manager/nfc_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'app_model.dart';
+import 'nfc.dart';
 import 'pantallas.dart';
 import 'ui/tokens.dart';
 import 'ui/widgets.dart';
@@ -60,17 +60,8 @@ class _CashlessAppState extends State<CashlessApp> with WidgetsBindingObserver {
   /// Modo lector: mientras la app está abierta, los toques de chip llegan solo a ella.
   Future<void> _nfc() async {
     try {
-      final disp = await NfcManager.instance.checkAvailability();
-      m.set(() => m.hayNfc = disp == NfcAvailability.enabled);
-      if (disp != NfcAvailability.enabled) return;
-      try {
-        await NfcManager.instance.stopSession();
-      } catch (_) {}
-      await NfcManager.instance.startSession(
-        pollingOptions: {NfcPollingOption.iso14443, NfcPollingOption.iso15693, NfcPollingOption.iso18092},
-        noPlatformSoundsAndroid: true,
-        onDiscovered: (tag) async => m.alLeerChip(tag),
-      );
+      final ok = await Nfc.empezar(alAcercar: m.alAcercar, alFallar: m.lecturaFallida);
+      m.set(() => m.hayNfc = ok);
     } catch (_) {
       m.set(() => m.hayNfc = false);
     }
